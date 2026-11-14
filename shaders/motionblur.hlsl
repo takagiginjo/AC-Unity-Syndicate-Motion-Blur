@@ -8,8 +8,14 @@
 // shader line for line, with c[] the same constant buffer.
 //
 // The blur runs on the finished TXAA frame, before the HUD is drawn: each pixel
-// is averaged along its own motion. Only the camera moves things here; a
-// character walking past a still camera is not blurred.
+// is averaged along its own motion.
+//
+// That motion is the camera's alone, so anything that moves by itself, above
+// all the player's character when the camera follows it, would be blurred as if
+// it were part of the static world. To tell them apart each pixel is compared
+// with last frame's picture (t2, the TXAA history) at the place the camera says
+// it came from. A still world matches; something moving by itself does not. The
+// blur is faded out where it does not.
 
 cbuffer constants : register(b0)
 {
@@ -18,7 +24,7 @@ cbuffer constants : register(b0)
     float samples;    // taps along the blur
     float frame;      // changes every frame, moves the noise
     float debug;      // 1 = show the motion instead of the image
-    float flip_y;     // 1 = turn the vertical part of the motion round
+    float protect;    // 0..1, how firmly things that move by themselves are kept out of the blur
     float padding0;
     float padding1;
 };
@@ -30,6 +36,7 @@ cbuffer txaa_params : register(b1)
 
 Texture2D<float4> source : register(t0);
 Texture2D<float4> depth_tex : register(t1);
+Texture2D<float4> history : register(t2);
 SamplerState linear_clamp : register(s0);
 RWTexture2D<float4> target : register(u0);
 
@@ -45,6 +52,25 @@ float2 txaa_motion(float2 uv, float d)
     if (abs(w) < 1.0e-6)
         return float2(0.0, 0.0);
     return float2(nx, ny) / w;
+}
+
+// How different two colours look, after a squeeze that keeps bright HDR values
+// from dominating.
+float color_error(float3 a, float3 b)
+{
+    float3 d = abs(max(a, 0.0) / (1.0 + max(a, 0.0)) - max(b, 0.0) / (1.0 + max(b, 0.0)));
+    return max(d.x, max(d.y, d.z));
+}
+
+// How badly the pixel at p disagrees with last frame, where the camera's motion
+// says it was. Which way the motion points is not known for certain, so both
+// ways are tried and the better match counts.
+float moving_error(int2 p, float2 uv_here, float2 m)
+{
+    float3 cur = source[p].rgb;
+    float ep = color_error(cur, history.SampleLevel(linear_clamp, uv_here + m, 0.0).rgb);
+    float em = color_error(cur, history.SampleLevel(linear_clamp, uv_here - m, 0.0).rgb);
+    return min(ep, em);
 }
 
 // Interleaved gradient noise: spreads the taps so a few of them don't band.
@@ -68,22 +94,38 @@ void main(uint3 id : SV_DispatchThreadID)
     int2 dp = int2(min(uint2(uv * float2(dw, dh)), uint2(dw - 1, dh - 1)));
     float d = depth_tex.Load(int3(dp, 0)).x;
 
-    // Clip space spans 2 across the screen; UV spans 1, and runs downwards.
-    float2 clip = txaa_motion(uv, d);
-    float2 m = float2(clip.x * 0.5, clip.y * -0.5);
-    if (flip_y > 0.5)
-        m.y = -m.y;
+    // Clip space spans 2 across the screen; UV spans 1.
+    float2 m = txaa_motion(uv, d) * 0.5;
 
     float4 here = source[id.xy];
+
+    // Is this pixel part of the still world, or does it move by itself?
+    float emax = 0.0;
+    float e1 = lerp(0.5, 0.05, protect);
+    float still = 1.0;
+    if (protect > 0.0)
+    {
+        emax = moving_error(int2(id.xy), uv, m);
+        int2 size = int2(int(width) - 1, int(height) - 1);
+        const int2 offsets[4] = {int2(3, 3), int2(-3, 3), int2(3, -3), int2(-3, -3)};
+        [unroll]
+        for (int k = 0; k < 4; ++k)
+        {
+            int2 q = clamp(int2(id.xy) + offsets[k], int2(0, 0), size);
+            emax = max(emax, moving_error(q, (float2(q) + 0.5) / float2(width, height), m));
+        }
+        still = 1.0 - smoothstep(e1 * 0.4, e1, emax);
+    }
 
     if (debug > 0.5)
     {
         // Red and green: how far the pixel moved sideways and up or down.
-        target[id.xy] = float4(saturate(abs(m) * 20.0), 0.0, 1.0);
+        // Blue: how sure it is that the pixel moves by itself.
+        target[id.xy] = float4(saturate(abs(m) * 20.0), saturate(emax / max(e1, 1.0e-4)), 1.0);
         return;
     }
 
-    float2 v = m * strength;
+    float2 v = m * strength * still;
     float aspect = float(width) / float(height);
     float len = length(v * float2(aspect, 1.0));
     float limit = len > max_length ? max_length / len : 1.0;

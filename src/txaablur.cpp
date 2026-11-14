@@ -12,7 +12,12 @@
 //      and copies the constant buffer, which holds last frame's camera.
 //   3. At the next draw (or when a deferred command list closes) the frame is
 //      copied, blurred along the camera's motion rebuilt from depth the way the
-//      game's own TXAA shader does it, and copied back.
+//      game's own TXAA shader does it, and copied back. Pixels that do not
+//      match last frame where the camera says they were (the player's
+//      character, other people, carriages) are kept out of the blur.
+//   4. The TXAA draw of the next frame reads this frame's result as its
+//      history. Before it does, the unblurred copy is put back, so the blur is
+//      never fed back into the game's own filter.
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -63,25 +68,25 @@ struct settings
     std::atomic<float> strength{0.5f}; // 0..1, share of the top setting
     std::atomic<float> scale{0.5f};    // 0..1, share of the top setting; multiplies the strength
     std::atomic<float> limit{0.02f};   // longest blur, fraction of the screen height: 1, 2 or 3%
-    std::atomic<bool> flip_y{false};   // turn the vertical part of the motion round
+    std::atomic<float> protect{0.7f};  // 0..1, how firmly things that move by themselves are kept out
     std::atomic<bool> debug{false};    // show the motion instead of the image
 };
 static settings g_settings;
 
 static void load_settings()
 {
-    int enabled = 1, strength = 50, scale = 50, limit = 2, flip = 0, debug = 0;
+    int enabled = 1, strength = 50, scale = 50, limit = 2, protect = 70, debug = 0;
     reshade::get_config_value(nullptr, SECTION, "Enabled", enabled);
     reshade::get_config_value(nullptr, SECTION, "MotionBlurPercent", strength);
     reshade::get_config_value(nullptr, SECTION, "MotionScalePercent", scale);
     reshade::get_config_value(nullptr, SECTION, "MotionBlurLimit", limit);
-    reshade::get_config_value(nullptr, SECTION, "FlipVertical", flip);
+    reshade::get_config_value(nullptr, SECTION, "MovingObjects", protect);
     reshade::get_config_value(nullptr, SECTION, "Debug", debug);
     g_settings.enabled = enabled != 0;
     g_settings.strength = float(std::clamp(strength, 0, 100)) / 100.0f;
     g_settings.scale = float(std::clamp(scale, 10, 100)) / 100.0f;
     g_settings.limit = float(std::clamp(limit, 1, 3)) / 100.0f;
-    g_settings.flip_y = flip != 0;
+    g_settings.protect = float(std::clamp(protect, 0, 100)) / 100.0f;
     g_settings.debug = debug != 0;
 }
 
@@ -209,7 +214,8 @@ static bool g_cb_ok = false;
 
 // What the TXAA draw gave us.
 static ComPtr<ID3D11Texture2D> g_target;
-static ComPtr<ID3D11ShaderResourceView> g_depth;
+static ComPtr<ID3D11ShaderResourceView> g_depth, g_history;
+static ComPtr<ID3D11Texture2D> g_last_blurred; // the texture blurred last time, to put its original back
 static DXGI_FORMAT g_target_view_format = DXGI_FORMAT_UNKNOWN;
 static bool g_pending = false;
 static ID3D11DeviceContext *g_pending_ctx = nullptr; // the context the TXAA draw was on
@@ -253,6 +259,8 @@ static void release_resources()
     g_pending_ctx = nullptr;
     g_target.Reset();
     g_depth.Reset();
+    g_history.Reset();
+    g_last_blurred.Reset();
     g_cbcopy.Reset();
     g_cb_ok = false;
     g_src_srv.Reset();
@@ -456,6 +464,24 @@ static void capture(ID3D11DeviceContext *ctx)
         return;
     }
 
+    ComPtr<ID3D11ShaderResourceView> history;
+    ctx->PSGetShaderResources(2, 1, history.GetAddressOf());
+
+    // This draw reads last frame's result as its history. If that is the texture
+    // blurred last time, put the unblurred picture back first, so the blur is
+    // not fed into the game's own filter.
+    if (history && g_last_blurred && g_src)
+    {
+        ComPtr<ID3D11Resource> hres;
+        history->GetResource(hres.GetAddressOf());
+        if (hres.Get() == static_cast<ID3D11Resource *>(g_last_blurred.Get()))
+        {
+            ctx->CopyResource(hres.Get(), g_src.Get());
+            if (g_stats.taa_draws < 3)
+                mb_log("history restored to the unblurred picture");
+        }
+    }
+
     D3D11_RENDER_TARGET_VIEW_DESC rd = {};
     rtv->GetDesc(&rd);
     D3D11_TEXTURE2D_DESC td = {};
@@ -463,6 +489,7 @@ static void capture(ID3D11DeviceContext *ctx)
 
     g_target = tex;
     g_depth = depth;
+    g_history = history;
     g_target_view_format = typed_format(rd.Format != DXGI_FORMAT_UNKNOWN ? rd.Format : td.Format);
     ++g_stats.taa_draws;
     capture_constants(ctx);
@@ -505,6 +532,7 @@ static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FO
     // A change of device can drop everything.
     if (!g_depth || !g_cbcopy)
         return;
+    const bool protect = g_settings.protect > 0.0f && g_history;
 
     // Constants first, so that nothing is saved before a failure could leave.
     const float constants[8] = {strength,
@@ -512,7 +540,7 @@ static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FO
                                 float(SAMPLES),
                                 float(g_frame % 64),
                                 debug ? 1.0f : 0.0f,
-                                g_settings.flip_y ? 1.0f : 0.0f,
+                                protect ? float(g_settings.protect) : 0.0f,
                                 0.0f,
                                 0.0f};
     D3D11_MAPPED_SUBRESOURCE mapped = {};
@@ -529,8 +557,8 @@ static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FO
     // back untouched.
     ComPtr<ID3D11ComputeShader> old_cs;
     ctx->CSGetShader(old_cs.GetAddressOf(), nullptr, nullptr);
-    ID3D11ShaderResourceView *old_srv[2] = {};
-    ctx->CSGetShaderResources(0, 2, old_srv);
+    ID3D11ShaderResourceView *old_srv[3] = {};
+    ctx->CSGetShaderResources(0, 3, old_srv);
     ID3D11UnorderedAccessView *old_uav = nullptr;
     ctx->CSGetUnorderedAccessViews(0, 1, &old_uav);
     ID3D11Buffer *old_cb[2] = {};
@@ -540,20 +568,20 @@ static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FO
 
     ctx->CopyResource(g_src.Get(), tex);
 
-    ID3D11ShaderResourceView *srvs[2] = {g_src_srv.Get(), g_depth.Get()};
+    ID3D11ShaderResourceView *srvs[3] = {g_src_srv.Get(), g_depth.Get(), protect ? g_history.Get() : nullptr};
     ID3D11UnorderedAccessView *uav = g_dst_uav.Get();
     ID3D11Buffer *cbs[2] = {g_cb.Get(), g_cbcopy.Get()};
     ID3D11SamplerState *smp = g_sampler.Get();
     const UINT keep = 0xFFFFFFFF;
     ctx->CSSetShader(g_cs.Get(), nullptr, 0);
-    ctx->CSSetShaderResources(0, 2, srvs);
+    ctx->CSSetShaderResources(0, 3, srvs);
     ctx->CSSetUnorderedAccessViews(0, 1, &uav, &keep);
     ctx->CSSetConstantBuffers(0, 2, cbs);
     ctx->CSSetSamplers(0, 1, &smp);
     ctx->Dispatch((desc.Width + 7) / 8, (desc.Height + 7) / 8, 1);
 
     ctx->CSSetShader(old_cs.Get(), nullptr, 0);
-    ctx->CSSetShaderResources(0, 2, old_srv);
+    ctx->CSSetShaderResources(0, 3, old_srv);
     ctx->CSSetUnorderedAccessViews(0, 1, &old_uav, &keep);
     ctx->CSSetConstantBuffers(0, 2, old_cb);
     ctx->CSSetSamplers(0, 1, &old_smp);
@@ -569,10 +597,11 @@ static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FO
         old_smp->Release();
 
     ctx->CopyResource(tex, g_dst.Get());
+    g_last_blurred = tex;
 
     if (++g_stats.blurs == 1)
-        mb_log("first blur ran (shutter %d%%, limit %d%%)", int(std::lround(strength * 100.0f)),
-               int(std::lround(g_settings.limit * 100.0f)));
+        mb_log("first blur ran (shutter %d%%, limit %d%%, moving objects %s)", int(std::lround(strength * 100.0f)),
+               int(std::lround(g_settings.limit * 100.0f)), protect ? "kept out" : "not kept out (no history)");
 }
 
 //----------------------------------------------------------------------------
@@ -674,10 +703,10 @@ static void on_destroy_device(device *dev)
 static void on_init_effect_runtime(effect_runtime *)
 {
     load_settings();
-    mb_log("settings: %s, motion blur %d%%, scale %d%%, longest blur %d%%, flip vertical %d, debug %d",
+    mb_log("settings: %s, motion blur %d%%, scale %d%%, longest blur %d%%, moving objects %d%%, debug %d",
            g_settings.enabled ? "on" : "off", int(std::lround(g_settings.strength * 100.0f)),
            int(std::lround(g_settings.scale * 100.0f)), int(std::lround(g_settings.limit * 100.0f)),
-           g_settings.flip_y ? 1 : 0, g_settings.debug ? 1 : 0);
+           int(std::lround(g_settings.protect * 100.0f)), g_settings.debug ? 1 : 0);
 }
 
 static void on_present(effect_runtime *)
@@ -734,14 +763,15 @@ static void draw_window(effect_runtime *)
         ImGui::SetTooltip("The longest streak a fast camera turn can make, as a share of the screen height. "
                           "Higher settings smear more.");
 
-    bool flip = g_settings.flip_y;
-    if (ImGui::Checkbox("Flip vertical", &flip))
+    int protect = int(std::lround(g_settings.protect * 100.0f));
+    if (ImGui::SliderInt("Moving objects", &protect, 0, 100, "%d%%"))
     {
-        g_settings.flip_y = flip;
-        reshade::set_config_value(nullptr, SECTION, "FlipVertical", flip ? 1 : 0);
+        g_settings.protect = float(protect) / 100.0f;
+        reshade::set_config_value(nullptr, SECTION, "MovingObjects", protect);
     }
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Tick this if streaks on diagonal camera moves lean the wrong way.");
+        ImGui::SetTooltip("Keeps your character, other people and carriages out of the blur. Only the still world "
+                          "is blurred by the camera. 0 blurs everything, higher keeps more things sharp.");
 
     bool debug = g_settings.debug;
     if (ImGui::Checkbox("Show motion (debug)", &debug))
@@ -750,8 +780,8 @@ static void draw_window(effect_runtime *)
         reshade::set_config_value(nullptr, SECTION, "Debug", debug ? 1 : 0);
     }
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Replaces the image with the decoded motion: red where things move sideways, "
-                          "green where they move up or down.");
+        ImGui::SetTooltip("Replaces the image with the motion: red where things move sideways, green where they "
+                          "move up or down, blue where something moves by itself.");
 
     ImGui::TextDisabled("%u TXAA draws, %u blurs, constants %s", g_stats.taa_draws, g_stats.blurs,
                         g_cb_ok ? "ok" : "missing");
@@ -767,7 +797,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
         if (!reshade::register_addon(module))
             return FALSE;
         open_log(module);
-        mb_log("Motion Blur (%s) v1 loaded", ACMB_GAME);
+        mb_log("Motion Blur (%s) v2 loaded", ACMB_GAME);
         reshade::register_event<reshade::addon_event::init_device>(on_init_device);
         reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
         reshade::register_event<reshade::addon_event::init_pipeline>(on_init_pipeline);
