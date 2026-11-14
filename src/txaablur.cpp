@@ -15,6 +15,8 @@
 //      game's own TXAA shader does it, and copied back. Pixels that do not
 //      match last frame where the camera says they were (the player's
 //      character, other people, carriages) are kept out of the blur.
+//   The player's character can be kept out of the blur with the scene's
+//   stencil buffer: the overlay finds which stencil bits mark it.
 //   4. The TXAA draw of the next frame reads this frame's result as its
 //      history. Before it does, the unblurred copy is put back, so the blur is
 //      never fed back into the game's own filter.
@@ -43,6 +45,7 @@
 #include <shared_mutex>
 #include <string>
 #include <unordered_set>
+#include <vector>
 
 using Microsoft::WRL::ComPtr;
 using namespace reshade::api;
@@ -68,25 +71,31 @@ struct settings
     std::atomic<float> strength{0.5f}; // 0..1, share of the top setting
     std::atomic<float> scale{0.5f};    // 0..1, share of the top setting; multiplies the strength
     std::atomic<float> limit{0.02f};   // longest blur, fraction of the screen height: 1, 2 or 3%
-    std::atomic<float> protect{0.7f};  // 0..1, how firmly things that move by themselves are kept out
+    std::atomic<float> protect{0.0f};  // 0..1, how firmly things that move by themselves are kept out
+    std::atomic<int> mask_bits{0};     // stencil bits that mark the player's character, 0 = no mask
+    std::atomic<bool> show_mask{false}; // show where the mask is
     std::atomic<bool> debug{false};    // show the motion instead of the image
 };
 static settings g_settings;
 
 static void load_settings()
 {
-    int enabled = 1, strength = 50, scale = 50, limit = 2, protect = 70, debug = 0;
+    int enabled = 1, strength = 50, scale = 50, limit = 2, protect = 0, mask = 0, show_mask = 0, debug = 0;
     reshade::get_config_value(nullptr, SECTION, "Enabled", enabled);
     reshade::get_config_value(nullptr, SECTION, "MotionBlurPercent", strength);
     reshade::get_config_value(nullptr, SECTION, "MotionScalePercent", scale);
     reshade::get_config_value(nullptr, SECTION, "MotionBlurLimit", limit);
     reshade::get_config_value(nullptr, SECTION, "MovingObjects", protect);
+    reshade::get_config_value(nullptr, SECTION, "CharacterStencil", mask);
+    reshade::get_config_value(nullptr, SECTION, "ShowMask", show_mask);
     reshade::get_config_value(nullptr, SECTION, "Debug", debug);
     g_settings.enabled = enabled != 0;
     g_settings.strength = float(std::clamp(strength, 0, 100)) / 100.0f;
     g_settings.scale = float(std::clamp(scale, 10, 100)) / 100.0f;
     g_settings.limit = float(std::clamp(limit, 1, 3)) / 100.0f;
     g_settings.protect = float(std::clamp(protect, 0, 100)) / 100.0f;
+    g_settings.mask_bits = std::clamp(mask, 0, 255);
+    g_settings.show_mask = show_mask != 0;
     g_settings.debug = debug != 0;
 }
 
@@ -216,6 +225,18 @@ static bool g_cb_ok = false;
 static ComPtr<ID3D11Texture2D> g_target;
 static ComPtr<ID3D11ShaderResourceView> g_depth, g_history;
 static ComPtr<ID3D11Texture2D> g_last_blurred; // the texture blurred last time, to put its original back
+
+// The scene's multisampled depth-stencil, found by looking at what the game
+// draws with. The candidate seen most often is the scene's.
+struct ds_candidate
+{
+    ComPtr<ID3D11Texture2D> tex;
+    ComPtr<ID3D11ShaderResourceView> stencil;
+    unsigned seen = 0;
+};
+static std::vector<ds_candidate> g_ds;
+static ComPtr<ID3D11ShaderResourceView> g_stencil; // the stencil plane chosen at the TXAA draw
+static unsigned g_draw_count = 0;
 static DXGI_FORMAT g_target_view_format = DXGI_FORMAT_UNKNOWN;
 static bool g_pending = false;
 static ID3D11DeviceContext *g_pending_ctx = nullptr; // the context the TXAA draw was on
@@ -261,6 +282,8 @@ static void release_resources()
     g_depth.Reset();
     g_history.Reset();
     g_last_blurred.Reset();
+    g_ds.clear();
+    g_stencil.Reset();
     g_cbcopy.Reset();
     g_cb_ok = false;
     g_src_srv.Reset();
@@ -303,7 +326,7 @@ static bool ensure_resources(ID3D11Device *dev, const D3D11_TEXTURE2D_DESC &desc
             return false;
         }
         D3D11_BUFFER_DESC bd = {};
-        bd.ByteWidth = 32;
+        bd.ByteWidth = 48;
         bd.Usage = D3D11_USAGE_DYNAMIC;
         bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
         bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -385,6 +408,64 @@ static bool ensure_resources(ID3D11Device *dev, const D3D11_TEXTURE2D_DESC &desc
     mb_log("working textures ready: %ux%u, texture format %u, view format %u", g_width, g_height,
            unsigned(g_tex_format), unsigned(g_view_format));
     return true;
+}
+
+//----------------------------------------------------------------------------
+// The scene's stencil
+
+// Looks at the depth-stencil bound now. A multisampled one of screen size with
+// a stencil plane we can read is a candidate for the scene's.
+static void sample_depth_stencil(ID3D11DeviceContext *ctx)
+{
+    ComPtr<ID3D11DepthStencilView> dsv;
+    ctx->OMGetRenderTargets(0, nullptr, dsv.GetAddressOf());
+    if (!dsv)
+        return;
+    ComPtr<ID3D11Resource> res;
+    dsv->GetResource(res.GetAddressOf());
+    ComPtr<ID3D11Texture2D> tex;
+    if (!res || FAILED(res.As(&tex)))
+        return;
+
+    for (ds_candidate &c : g_ds)
+    {
+        if (c.tex.Get() == tex.Get())
+        {
+            ++c.seen;
+            return;
+        }
+    }
+    if (g_ds.size() >= 6)
+        return;
+
+    D3D11_TEXTURE2D_DESC d = {};
+    tex->GetDesc(&d);
+    DXGI_FORMAT stencil_format = DXGI_FORMAT_UNKNOWN;
+    if (d.Format == DXGI_FORMAT_R24G8_TYPELESS || d.Format == DXGI_FORMAT_D24_UNORM_S8_UINT)
+        stencil_format = DXGI_FORMAT_X24_TYPELESS_G8_UINT;
+    else if (d.Format == DXGI_FORMAT_R32G8X24_TYPELESS || d.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT)
+        stencil_format = DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
+    if (stencil_format == DXGI_FORMAT_UNKNOWN || d.SampleDesc.Count < 2 || d.Width < 1280 || d.ArraySize != 1 ||
+        !(d.BindFlags & D3D11_BIND_SHADER_RESOURCE))
+        return;
+
+    ComPtr<ID3D11Device> dev;
+    ctx->GetDevice(dev.GetAddressOf());
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+    sd.Format = stencil_format;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
+    ds_candidate c;
+    if (FAILED(dev->CreateShaderResourceView(tex.Get(), &sd, c.stencil.GetAddressOf())))
+    {
+        mb_log("stencil: could not read the stencil of a %ux%u depth buffer, format %u", d.Width, d.Height,
+               unsigned(d.Format));
+        return;
+    }
+    c.tex = tex;
+    c.seen = 1;
+    g_ds.push_back(c);
+    mb_log("stencil: depth-stencil candidate %ux%u format %u samples %u", d.Width, d.Height, unsigned(d.Format),
+           d.SampleDesc.Count);
 }
 
 //----------------------------------------------------------------------------
@@ -487,6 +568,17 @@ static void capture(ID3D11DeviceContext *ctx)
     D3D11_TEXTURE2D_DESC td = {};
     tex->GetDesc(&td);
 
+    g_stencil.Reset();
+    unsigned best = 0;
+    for (const ds_candidate &c : g_ds)
+    {
+        if (c.seen > best)
+        {
+            best = c.seen;
+            g_stencil = c.stencil;
+        }
+    }
+
     g_target = tex;
     g_depth = depth;
     g_history = history;
@@ -535,13 +627,17 @@ static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FO
     const bool protect = g_settings.protect > 0.0f && g_history;
 
     // Constants first, so that nothing is saved before a failure could leave.
-    const float constants[8] = {strength,
+    const float constants[12] = {strength,
                                 g_settings.limit.load(),
                                 float(SAMPLES),
                                 float(g_frame % 64),
                                 debug ? 1.0f : 0.0f,
                                 protect ? float(g_settings.protect) : 0.0f,
                                 0.0f,
+                                0.0f,
+                                float(g_settings.mask_bits.load()),
+                                g_settings.show_mask ? 1.0f : 0.0f,
+                                g_stencil ? 1.0f : 0.0f,
                                 0.0f};
     D3D11_MAPPED_SUBRESOURCE mapped = {};
     if (FAILED(ctx->Map(g_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
@@ -557,8 +653,8 @@ static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FO
     // back untouched.
     ComPtr<ID3D11ComputeShader> old_cs;
     ctx->CSGetShader(old_cs.GetAddressOf(), nullptr, nullptr);
-    ID3D11ShaderResourceView *old_srv[3] = {};
-    ctx->CSGetShaderResources(0, 3, old_srv);
+    ID3D11ShaderResourceView *old_srv[4] = {};
+    ctx->CSGetShaderResources(0, 4, old_srv);
     ID3D11UnorderedAccessView *old_uav = nullptr;
     ctx->CSGetUnorderedAccessViews(0, 1, &old_uav);
     ID3D11Buffer *old_cb[2] = {};
@@ -568,20 +664,21 @@ static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FO
 
     ctx->CopyResource(g_src.Get(), tex);
 
-    ID3D11ShaderResourceView *srvs[3] = {g_src_srv.Get(), g_depth.Get(), protect ? g_history.Get() : nullptr};
+    ID3D11ShaderResourceView *srvs[4] = {g_src_srv.Get(), g_depth.Get(), protect ? g_history.Get() : nullptr,
+                                         g_stencil.Get()};
     ID3D11UnorderedAccessView *uav = g_dst_uav.Get();
     ID3D11Buffer *cbs[2] = {g_cb.Get(), g_cbcopy.Get()};
     ID3D11SamplerState *smp = g_sampler.Get();
     const UINT keep = 0xFFFFFFFF;
     ctx->CSSetShader(g_cs.Get(), nullptr, 0);
-    ctx->CSSetShaderResources(0, 3, srvs);
+    ctx->CSSetShaderResources(0, 4, srvs);
     ctx->CSSetUnorderedAccessViews(0, 1, &uav, &keep);
     ctx->CSSetConstantBuffers(0, 2, cbs);
     ctx->CSSetSamplers(0, 1, &smp);
     ctx->Dispatch((desc.Width + 7) / 8, (desc.Height + 7) / 8, 1);
 
     ctx->CSSetShader(old_cs.Get(), nullptr, 0);
-    ctx->CSSetShaderResources(0, 3, old_srv);
+    ctx->CSSetShaderResources(0, 4, old_srv);
     ctx->CSSetUnorderedAccessViews(0, 1, &old_uav, &keep);
     ctx->CSSetConstantBuffers(0, 2, old_cb);
     ctx->CSSetSamplers(0, 1, &old_smp);
@@ -600,8 +697,8 @@ static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FO
     g_last_blurred = tex;
 
     if (++g_stats.blurs == 1)
-        mb_log("first blur ran (shutter %d%%, limit %d%%, moving objects %s)", int(std::lround(strength * 100.0f)),
-               int(std::lround(g_settings.limit * 100.0f)), protect ? "kept out" : "not kept out (no history)");
+        mb_log("first blur ran (shutter %d%%, limit %d%%, stencil %s)", int(std::lround(strength * 100.0f)),
+               int(std::lround(g_settings.limit * 100.0f)), g_stencil ? "found" : "not found yet");
 }
 
 //----------------------------------------------------------------------------
@@ -626,6 +723,9 @@ static void process(command_list *cmd)
         ++g_stats.draws_immediate;
     else
         ++g_stats.draws_deferred;
+
+    if ((++g_draw_count & 63) == 0)
+        sample_depth_stencil(ctx);
 
     // The draw after a TXAA draw on the same context: the frame is finished
     // and untouched.
@@ -703,10 +803,10 @@ static void on_destroy_device(device *dev)
 static void on_init_effect_runtime(effect_runtime *)
 {
     load_settings();
-    mb_log("settings: %s, motion blur %d%%, scale %d%%, longest blur %d%%, moving objects %d%%, debug %d",
+    mb_log("settings: %s, motion blur %d%%, scale %d%%, longest blur %d%%, moving objects %d%%, character stencil %d, debug %d",
            g_settings.enabled ? "on" : "off", int(std::lround(g_settings.strength * 100.0f)),
            int(std::lround(g_settings.scale * 100.0f)), int(std::lround(g_settings.limit * 100.0f)),
-           int(std::lround(g_settings.protect * 100.0f)), g_settings.debug ? 1 : 0);
+           int(std::lround(g_settings.protect * 100.0f)), g_settings.mask_bits.load(), g_settings.debug ? 1 : 0);
 }
 
 static void on_present(effect_runtime *)
@@ -773,6 +873,23 @@ static void draw_window(effect_runtime *)
         ImGui::SetTooltip("Keeps your character, other people and carriages out of the blur. Only the still world "
                           "is blurred by the camera. 0 blurs everything, higher keeps more things sharp.");
 
+    int mask = g_settings.mask_bits;
+    if (ImGui::SliderInt("Character mask", &mask, 0, 255))
+    {
+        g_settings.mask_bits = mask;
+        reshade::set_config_value(nullptr, SECTION, "CharacterStencil", mask);
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Stencil bits that mark your character, so it is not blurred. 0 = off. "
+                          "Tick 'Show the mask' and try 1, 2, 4, 8, 16, 32, 64, 128 (Ctrl+click to type): "
+                          "the value that turns your character red is the one.");
+    bool show = g_settings.show_mask;
+    if (ImGui::Checkbox("Show the mask", &show))
+    {
+        g_settings.show_mask = show;
+        reshade::set_config_value(nullptr, SECTION, "ShowMask", show ? 1 : 0);
+    }
+
     bool debug = g_settings.debug;
     if (ImGui::Checkbox("Show motion (debug)", &debug))
     {
@@ -783,8 +900,8 @@ static void draw_window(effect_runtime *)
         ImGui::SetTooltip("Replaces the image with the motion: red where things move sideways, green where they "
                           "move up or down, blue where something moves by itself.");
 
-    ImGui::TextDisabled("%u TXAA draws, %u blurs, constants %s", g_stats.taa_draws, g_stats.blurs,
-                        g_cb_ok ? "ok" : "missing");
+    ImGui::TextDisabled("%u TXAA draws, %u blurs, constants %s, stencil %s", g_stats.taa_draws, g_stats.blurs,
+                        g_cb_ok ? "ok" : "missing", g_stencil ? "found" : "not found");
 }
 
 //----------------------------------------------------------------------------
@@ -797,7 +914,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
         if (!reshade::register_addon(module))
             return FALSE;
         open_log(module);
-        mb_log("Motion Blur (%s) v2 loaded", ACMB_GAME);
+        mb_log("Motion Blur (%s) v3 loaded", ACMB_GAME);
         reshade::register_event<reshade::addon_event::init_device>(on_init_device);
         reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
         reshade::register_event<reshade::addon_event::init_pipeline>(on_init_pipeline);

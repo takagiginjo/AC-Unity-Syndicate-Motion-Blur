@@ -27,6 +27,10 @@ cbuffer constants : register(b0)
     float protect;    // 0..1, how firmly things that move by themselves are kept out of the blur
     float padding0;
     float padding1;
+    float mask_bits;  // stencil bits that mark the player's character, 0 = no mask
+    float show_mask;  // 1 = show where the mask is, instead of blurring
+    float has_stencil; // 1 = the stencil texture is bound
+    float padding2;
 };
 
 cbuffer txaa_params : register(b1)
@@ -37,6 +41,7 @@ cbuffer txaa_params : register(b1)
 Texture2D<float4> source : register(t0);
 Texture2D<float4> depth_tex : register(t1);
 Texture2D<float4> history : register(t2);
+Texture2DMS<uint2> stencil_tex : register(t3); // the scene's stencil plane, multisampled; the stencil is in .y
 SamplerState linear_clamp : register(s0);
 RWTexture2D<float4> target : register(u0);
 
@@ -73,6 +78,20 @@ float moving_error(int2 p, float2 uv_here, float2 m)
     return min(ep, em);
 }
 
+// Stencil bits of a pixel of the scene's depth-stencil, both samples together.
+uint stencil_bits(float2 uv)
+{
+    uint sw, sh, sc;
+    stencil_tex.GetDimensions(sw, sh, sc);
+    int2 p = clamp(int2(uv * float2(sw, sh)), int2(0, 0), int2(int(sw) - 1, int(sh) - 1));
+    return stencil_tex.Load(p, 0).y | stencil_tex.Load(p, 1).y;
+}
+
+bool masked(float2 uv, uint bits)
+{
+    return (stencil_bits(uv) & bits) != 0u;
+}
+
 // Interleaved gradient noise: spreads the taps so a few of them don't band.
 float noise(uint2 p, float f)
 {
@@ -98,6 +117,28 @@ void main(uint3 id : SV_DispatchThreadID)
     float2 m = txaa_motion(uv, d) * 0.5;
 
     float4 here = source[id.xy];
+
+    // The player's character, marked in the stencil: not blurred, and not
+    // dragged into the blur of the pixels around it.
+    uint bits = uint(mask_bits);
+    bool mask_on = has_stencil > 0.5 && bits != 0u;
+    if (mask_on)
+    {
+        bool center = masked(uv, bits);
+        if (show_mask > 0.5)
+        {
+            target[id.xy] = center ? lerp(here, float4(1.0, 0.0, 0.0, 1.0), 0.65) : here;
+            return;
+        }
+        // The edge of the character is antialiased: look one pixel round.
+        float2 px = 1.0 / float2(width, height);
+        if (center || masked(uv + float2(px.x, 0.0), bits) || masked(uv - float2(px.x, 0.0), bits) ||
+            masked(uv + float2(0.0, px.y), bits) || masked(uv - float2(0.0, px.y), bits))
+        {
+            target[id.xy] = here;
+            return;
+        }
+    }
 
     // Is this pixel part of the still world, or does it move by itself?
     float emax = 0.0;
@@ -142,13 +183,18 @@ void main(uint3 id : SV_DispatchThreadID)
     int n = clamp(int(samples), 2, 32);
     float jitter = noise(id.xy, frame) - 0.5;
     float3 sum = float3(0.0, 0.0, 0.0);
+    float weight = 0.0;
     [loop]
     for (int i = 0; i < n; ++i)
     {
         // From half a blur behind to half ahead, each tap moved a little by
         // the noise inside its own slot.
         float t = (float(i) + 0.5 + jitter) / float(n) - 0.5;
-        sum += source.SampleLevel(linear_clamp, uv + v * t, 0.0).rgb;
+        float2 tap_uv = uv + v * t;
+        // A tap that lands on the character would drag it into the background.
+        float w = (mask_on && masked(tap_uv, bits)) ? 0.0 : 1.0;
+        sum += source.SampleLevel(linear_clamp, tap_uv, 0.0).rgb * w;
+        weight += w;
     }
-    target[id.xy] = float4(sum / float(n), here.a);
+    target[id.xy] = float4(weight > 0.0 ? sum / weight : here.rgb, here.a);
 }
