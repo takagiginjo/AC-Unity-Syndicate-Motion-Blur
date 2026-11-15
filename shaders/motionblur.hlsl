@@ -12,17 +12,19 @@
 //
 // That motion is the camera's alone, so anything that moves by itself, above
 // all the player's character when the camera follows it, would be blurred as if
-// it were part of the static world. The game marks characters (people and
-// horses) in the stencil buffer, but it marks them all alike. The player's is
-// found as the marked pixels inside an area of the screen, round the place the
-// camera keeps the player (mask_area), and not much nearer or farther than the
-// player (mask_depth). Those pixels are told apart from the world, and each
-// kind is blurred only with its own kind, so neither drags the other along. A
-// protected character is then either blurred like the world, kept sharp, or kept
-// sharp only while it moves by itself: its pixels are compared with last frame's
-// picture (t2, the TXAA history) at the place the camera says they came from.
-// A character standing still in the world matches; one that walks, or that the
-// camera follows, does not.
+// it were part of the static world.
+//
+// The game marks characters (people and horses) in the stencil buffer, all
+// alike. Among them the player's is the one the camera follows: its pixels stay
+// where they were last frame while the camera's own motion says they should
+// have moved. So each character pixel is compared with last frame's picture (t2,
+// the TXAA history) twice: at the same place, and at the place the camera says
+// the world would have put it. A pixel that matches at the same place and not at
+// the other is camera-locked, the player's (or the horse the player rides), and
+// is kept sharp. A person standing still in the world matches the other way and
+// blurs with the world; a passer-by matches neither way and is left to the
+// character setting. Characters and the world are blurred only with their own
+// kind, so neither drags the other along.
 
 cbuffer constants : register(b0)
 {
@@ -31,15 +33,14 @@ cbuffer constants : register(b0)
     float samples;    // taps along the blur
     float frame;      // changes every frame, moves the noise
     float debug;      // 1 = show the motion instead of the image
-    float char_mode;  // 0 = characters blur like the world, 1 = sharp while they move, 2 = always sharp
+    float char_mode;  // 0 = characters blur like the world, 1 = the one the camera follows stays sharp,
+                      // 2 = all that move by themselves stay sharp, 3 = always sharp
     float padding0;
     float padding1;
     float mask_bits;  // stencil bits that mark characters, 0 = no mask
     float show_mask;  // 1 = show where the mask is, instead of blurring
     float has_stencil; // 1 = the stencil texture is bound
     float padding2;
-    float4 mask_area;  // where the player is kept: centre x, centre y, radius x, radius y (fractions of the screen)
-    float4 mask_depth; // x: how far from the player's distance a character may be, as a ratio
 };
 
 cbuffer txaa_params : register(b1)
@@ -101,63 +102,6 @@ bool masked(float2 uv, uint bits)
     return (stencil_bits(uv) & bits) != 0u;
 }
 
-float depth_at(float2 uv)
-{
-    uint dw, dh;
-    depth_tex.GetDimensions(dw, dh);
-    int2 q = clamp(int2(uv * float2(dw, dh)), int2(0, 0), int2(int(dw) - 1, int(dh) - 1));
-    return depth_tex.Load(int3(q, 0)).x;
-}
-
-// Proportional to 1 / distance, for the usual perspective depth.
-float nearness(float2 uv)
-{
-    return max(1.0 - depth_at(uv), 1.0e-6);
-}
-
-bool in_area(float2 uv)
-{
-    float2 e = (uv - mask_area.xy) / max(mask_area.zw, float2(1.0e-4, 1.0e-4));
-    return dot(e, e) <= 1.0;
-}
-
-// The player, taken to be the nearest marked pixel round the middle of the area.
-bool find_player(uint bits, out float anchor)
-{
-    anchor = 0.0;
-    bool found = false;
-    const float2 spots[5] = {float2(0.0, 0.0), float2(0.5, 0.0), float2(-0.5, 0.0), float2(0.0, -0.6), float2(0.0, 0.6)};
-    [unroll]
-    for (int i = 0; i < 5; ++i)
-    {
-        float2 p = mask_area.xy + spots[i] * mask_area.zw;
-        if (masked(p, bits))
-        {
-            float q = nearness(p);
-            if (q > anchor)
-            {
-                anchor = q;
-                found = true;
-            }
-        }
-    }
-    return found;
-}
-
-// A marked pixel inside the area, and about as far from the camera as the player.
-bool protected_char(float2 uv, uint bits, float anchor, bool has_anchor)
-{
-    if (!masked(uv, bits) || !in_area(uv))
-        return false;
-    if (has_anchor)
-    {
-        float q = nearness(uv);
-        if (max(q / anchor, anchor / q) > mask_depth.x)
-            return false;
-    }
-    return true;
-}
-
 // Interleaved gradient noise: spreads the taps so a few of them don't band.
 float noise(uint2 p, float f)
 {
@@ -184,24 +128,12 @@ void main(uint3 id : SV_DispatchThreadID)
 
     float4 here = source[id.xy];
 
-    // Characters, marked in the stencil, and the player's among them.
+    // Characters, marked in the stencil.
     uint bits = uint(mask_bits);
     bool mask_here = has_stencil > 0.5 && bits != 0u;
-    float anchor = 0.0;
-    bool has_anchor = mask_here && find_player(bits, anchor);
     if (mask_here && show_mask > 0.5)
     {
-        // Red: kept out of the blur. Blue: marked, but outside the limits, so
-        // blurred. White: the edge of the area.
-        float4 shown = here;
-        if (masked(uv, bits))
-            shown = lerp(here, float4(0.2, 0.4, 1.0, 1.0), 0.5);
-        if (protected_char(uv, bits, anchor, has_anchor))
-            shown = lerp(here, float4(1.0, 0.0, 0.0, 1.0), 0.65);
-        float2 e = (uv - mask_area.xy) / max(mask_area.zw, float2(1.0e-4, 1.0e-4));
-        if (abs(length(e) - 1.0) < 0.012)
-            shown = float4(1.0, 1.0, 1.0, 1.0);
-        target[id.xy] = shown;
+        target[id.xy] = masked(uv, bits) ? lerp(here, float4(1.0, 0.0, 0.0, 1.0), 0.65) : here;
         return;
     }
     bool mask_on = mask_here && (char_mode > 0.5 || debug > 0.5);
@@ -210,40 +142,44 @@ void main(uint3 id : SV_DispatchThreadID)
     {
         // The edge of a character is antialiased: look one pixel round.
         float2 px = 1.0 / float2(width, height);
-        is_char = protected_char(uv, bits, anchor, has_anchor) ||
-                  protected_char(uv + float2(px.x, 0.0), bits, anchor, has_anchor) ||
-                  protected_char(uv - float2(px.x, 0.0), bits, anchor, has_anchor) ||
-                  protected_char(uv + float2(0.0, px.y), bits, anchor, has_anchor) ||
-                  protected_char(uv - float2(0.0, px.y), bits, anchor, has_anchor);
+        is_char = masked(uv, bits) || masked(uv + float2(px.x, 0.0), bits) || masked(uv - float2(px.x, 0.0), bits) ||
+                  masked(uv + float2(0.0, px.y), bits) || masked(uv - float2(0.0, px.y), bits);
     }
 
-    // Does a character move by itself?
+    // Is a character pixel the one the camera follows, or does it move by itself?
+    float lock = 0.0;
     float emax = 0.0;
     float still = 1.0;
     const float e1 = 0.15;
-    if (is_char && char_mode > 1.5)
+    if (is_char && char_mode > 2.5)
     {
         still = 0.0;
     }
     else if (is_char && char_mode > 0.5)
     {
-        emax = moving_error(int2(id.xy), uv, m);
         int2 size = int2(int(width) - 1, int(height) - 1);
-        const int2 offsets[4] = {int2(3, 3), int2(-3, 3), int2(3, -3), int2(-3, -3)};
+        const int2 offsets[5] = {int2(0, 0), int2(3, 3), int2(-3, 3), int2(3, -3), int2(-3, -3)};
         [unroll]
-        for (int k = 0; k < 4; ++k)
+        for (int k = 0; k < 5; ++k)
         {
             int2 q = clamp(int2(id.xy) + offsets[k], int2(0, 0), size);
-            emax = max(emax, moving_error(q, (float2(q) + 0.5) / float2(width, height), m));
+            float2 uvq = (float2(q) + 0.5) / float2(width, height);
+            float3 cur = source[q].rgb;
+            float stay = color_error(cur, history.SampleLevel(linear_clamp, uvq, 0.0).rgb);
+            float moved = min(color_error(cur, history.SampleLevel(linear_clamp, uvq + m, 0.0).rgb),
+                              color_error(cur, history.SampleLevel(linear_clamp, uvq - m, 0.0).rgb));
+            // Matches where it was, and not where the camera moved it: the player's.
+            lock = max(lock, saturate((moved - stay - 0.02) / 0.06));
+            emax = max(emax, moved);
         }
-        still = 1.0 - smoothstep(e1 * 0.4, e1, emax);
+        still = char_mode < 1.5 ? 1.0 - lock : 1.0 - smoothstep(e1 * 0.4, e1, emax);
     }
 
     if (debug > 0.5)
     {
         // Red and green: how far the pixel moved sideways and up or down.
-        // Blue: how sure it is that a character pixel moves by itself.
-        target[id.xy] = float4(saturate(abs(m) * 20.0), saturate(emax / e1), 1.0);
+        // Blue: how sure it is that a character pixel is kept sharp.
+        target[id.xy] = float4(saturate(abs(m) * 20.0), char_mode < 1.5 ? lock : saturate(emax / e1), 1.0);
         return;
     }
 
@@ -273,7 +209,7 @@ void main(uint3 id : SV_DispatchThreadID)
         float t = (float(i) + 0.5 + jitter) / float(n) - 0.5;
         float2 tap_uv = uv + v * t;
         // Characters blur with characters, the world with the world.
-        float w = (mask_on && protected_char(tap_uv, bits, anchor, has_anchor) != is_char) ? 0.0 : 1.0;
+        float w = (mask_on && masked(tap_uv, bits) != is_char) ? 0.0 : 1.0;
         sum += source.SampleLevel(linear_clamp, tap_uv, 0.0).rgb * w;
         weight += w;
     }
