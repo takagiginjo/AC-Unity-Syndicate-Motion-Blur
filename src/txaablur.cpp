@@ -79,6 +79,9 @@ struct settings
     std::atomic<int> char_mode{1};     // 0 = blur like the world, 1 = sharp while moving, 2 = always sharp
     std::atomic<int> mask_bits{ACMB_MASK_DEFAULT}; // stencil bits that mark characters, 0 = no mask
     std::atomic<bool> show_mask{false}; // show where the mask is
+    // Where the player is kept, as percentages: centre, size of the area, and how
+    // far from the player's distance a character may be (150 = 1.5 times).
+    std::atomic<int> area_x{50}, area_y{58}, area_w{20}, area_h{40}, area_depth{160};
     std::atomic<bool> debug{false};    // show the motion instead of the image
 };
 static settings g_settings;
@@ -86,6 +89,7 @@ static settings g_settings;
 static void load_settings()
 {
     int enabled = 1, strength = 50, scale = 50, limit = 2, char_mode = 1, mask = ACMB_MASK_DEFAULT, show_mask = 0, debug = 0;
+    int area_x = 50, area_y = 58, area_w = 20, area_h = 40, area_depth = 160;
     reshade::get_config_value(nullptr, SECTION, "Enabled", enabled);
     reshade::get_config_value(nullptr, SECTION, "MotionBlurPercent", strength);
     reshade::get_config_value(nullptr, SECTION, "MotionScalePercent", scale);
@@ -93,6 +97,11 @@ static void load_settings()
     reshade::get_config_value(nullptr, SECTION, "CharacterMode", char_mode);
     reshade::get_config_value(nullptr, SECTION, "CharacterStencil", mask);
     reshade::get_config_value(nullptr, SECTION, "ShowMask", show_mask);
+    reshade::get_config_value(nullptr, SECTION, "AreaX", area_x);
+    reshade::get_config_value(nullptr, SECTION, "AreaY", area_y);
+    reshade::get_config_value(nullptr, SECTION, "AreaWidth", area_w);
+    reshade::get_config_value(nullptr, SECTION, "AreaHeight", area_h);
+    reshade::get_config_value(nullptr, SECTION, "AreaDepth", area_depth);
     reshade::get_config_value(nullptr, SECTION, "Debug", debug);
     g_settings.enabled = enabled != 0;
     g_settings.strength = float(std::clamp(strength, 0, 100)) / 100.0f;
@@ -101,6 +110,11 @@ static void load_settings()
     g_settings.char_mode = std::clamp(char_mode, 0, 2);
     g_settings.mask_bits = std::clamp(mask, 0, 255);
     g_settings.show_mask = show_mask != 0;
+    g_settings.area_x = std::clamp(area_x, 0, 100);
+    g_settings.area_y = std::clamp(area_y, 0, 100);
+    g_settings.area_w = std::clamp(area_w, 1, 60);
+    g_settings.area_h = std::clamp(area_h, 1, 80);
+    g_settings.area_depth = std::clamp(area_depth, 110, 500);
     g_settings.debug = debug != 0;
 }
 
@@ -331,7 +345,7 @@ static bool ensure_resources(ID3D11Device *dev, const D3D11_TEXTURE2D_DESC &desc
             return false;
         }
         D3D11_BUFFER_DESC bd = {};
-        bd.ByteWidth = 48;
+        bd.ByteWidth = 80;
         bd.Usage = D3D11_USAGE_DYNAMIC;
         bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
         bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -637,7 +651,7 @@ static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FO
     const bool history_needed = char_mode == 1;
 
     // Constants first, so that nothing is saved before a failure could leave.
-    const float constants[12] = {strength,
+    const float constants[20] = {strength,
                                 g_settings.limit.load(),
                                 float(SAMPLES),
                                 float(g_frame % 64),
@@ -648,6 +662,14 @@ static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FO
                                 float(g_settings.mask_bits.load()),
                                 g_settings.show_mask ? 1.0f : 0.0f,
                                 g_stencil ? 1.0f : 0.0f,
+                                0.0f,
+                                g_settings.area_x / 100.0f,
+                                g_settings.area_y / 100.0f,
+                                g_settings.area_w / 100.0f,
+                                g_settings.area_h / 100.0f,
+                                g_settings.area_depth / 100.0f,
+                                0.0f,
+                                0.0f,
                                 0.0f};
     D3D11_MAPPED_SUBRESOURCE mapped = {};
     if (FAILED(ctx->Map(g_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
@@ -880,10 +902,10 @@ static void draw_window(effect_runtime *)
         reshade::set_config_value(nullptr, SECTION, "CharacterMode", chars);
     }
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("People and horses are marked in the game's stencil. The camera's motion is wrong for "
-                          "anything that moves by itself, your character most of all when the camera follows it. "
-                          "Sharp while moving: blurred only when standing still in the world. "
-                          "Needs the right Character mask.");
+        ImGui::SetTooltip("Applies to your character, and to others near it: the area set below. "
+                          "The camera's motion is wrong for anything that moves by itself, your character most of all "
+                          "when the camera follows it. Sharp while moving: blurred only when standing still in the "
+                          "world. Needs the right Character mask.");
 
     int mask = g_settings.mask_bits;
     if (ImGui::SliderInt("Character mask", &mask, 0, 255))
@@ -893,7 +915,30 @@ static void draw_window(effect_runtime *)
     }
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Stencil bits that mark characters (people and horses). 0 = off. Tick 'Show the mask' "
-                          "to see them in red; try 1, 2, 4, 8, 16, 32, 64, 128 (Ctrl+click to type).");
+                          "to see them: red are kept sharp, blue are marked but outside the area and blurred. "
+                          "Try 1, 2, 4, 8, 16, 32, 64, 128 (Ctrl+click to type).");
+    auto area_slider = [](const char *label, std::atomic<int> &value, const char *key, int lo, int hi,
+                          const char *format, const char *tip) {
+        int v = value;
+        if (ImGui::SliderInt(label, &v, lo, hi, format))
+        {
+            value = v;
+            reshade::set_config_value(nullptr, SECTION, key, v);
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("%s", tip);
+    };
+    area_slider("Mask centre X", g_settings.area_x, "AreaX", 0, 100, "%d%%",
+                "Where your character stands on the screen, across. The white ring shows the area.");
+    area_slider("Mask centre Y", g_settings.area_y, "AreaY", 0, 100, "%d%%",
+                "Where your character stands on the screen, down.");
+    area_slider("Mask width", g_settings.area_w, "AreaWidth", 1, 60, "%d%%",
+                "How far across the area reaches, as a share of the screen width.");
+    area_slider("Mask height", g_settings.area_h, "AreaHeight", 1, 80, "%d%%",
+                "How far down and up the area reaches, as a share of the screen height.");
+    area_slider("Mask depth range", g_settings.area_depth, "AreaDepth", 110, 500, "%d%%",
+                "How much nearer or farther than your character another one may be and still be kept sharp. "
+                "160% = from 1/1.6 to 1.6 times your character's distance. Lower keeps out more of the others.");
     bool show = g_settings.show_mask;
     if (ImGui::Checkbox("Show the mask", &show))
     {
@@ -925,7 +970,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
         if (!reshade::register_addon(module))
             return FALSE;
         open_log(module);
-        mb_log("Motion Blur (%s) v4 loaded", ACMB_GAME);
+        mb_log("Motion Blur (%s) v5 loaded", ACMB_GAME);
         reshade::register_event<reshade::addon_event::init_device>(on_init_device);
         reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
         reshade::register_event<reshade::addon_event::init_pipeline>(on_init_pipeline);

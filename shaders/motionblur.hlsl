@@ -13,10 +13,13 @@
 // That motion is the camera's alone, so anything that moves by itself, above
 // all the player's character when the camera follows it, would be blurred as if
 // it were part of the static world. The game marks characters (people and
-// horses) in the stencil buffer. Those pixels are told apart from the world, and
-// each kind is blurred only with its own kind, so neither drags the other along.
-// A character is then either blurred like the world, kept sharp, or kept sharp
-// only while it moves by itself: its pixels are compared with last frame's
+// horses) in the stencil buffer, but it marks them all alike. The player's is
+// found as the marked pixels inside an area of the screen, round the place the
+// camera keeps the player (mask_area), and not much nearer or farther than the
+// player (mask_depth). Those pixels are told apart from the world, and each
+// kind is blurred only with its own kind, so neither drags the other along. A
+// protected character is then either blurred like the world, kept sharp, or kept
+// sharp only while it moves by itself: its pixels are compared with last frame's
 // picture (t2, the TXAA history) at the place the camera says they came from.
 // A character standing still in the world matches; one that walks, or that the
 // camera follows, does not.
@@ -35,6 +38,8 @@ cbuffer constants : register(b0)
     float show_mask;  // 1 = show where the mask is, instead of blurring
     float has_stencil; // 1 = the stencil texture is bound
     float padding2;
+    float4 mask_area;  // where the player is kept: centre x, centre y, radius x, radius y (fractions of the screen)
+    float4 mask_depth; // x: how far from the player's distance a character may be, as a ratio
 };
 
 cbuffer txaa_params : register(b1)
@@ -96,6 +101,63 @@ bool masked(float2 uv, uint bits)
     return (stencil_bits(uv) & bits) != 0u;
 }
 
+float depth_at(float2 uv)
+{
+    uint dw, dh;
+    depth_tex.GetDimensions(dw, dh);
+    int2 q = clamp(int2(uv * float2(dw, dh)), int2(0, 0), int2(int(dw) - 1, int(dh) - 1));
+    return depth_tex.Load(int3(q, 0)).x;
+}
+
+// Proportional to 1 / distance, for the usual perspective depth.
+float nearness(float2 uv)
+{
+    return max(1.0 - depth_at(uv), 1.0e-6);
+}
+
+bool in_area(float2 uv)
+{
+    float2 e = (uv - mask_area.xy) / max(mask_area.zw, float2(1.0e-4, 1.0e-4));
+    return dot(e, e) <= 1.0;
+}
+
+// The player, taken to be the nearest marked pixel round the middle of the area.
+bool find_player(uint bits, out float anchor)
+{
+    anchor = 0.0;
+    bool found = false;
+    const float2 spots[5] = {float2(0.0, 0.0), float2(0.5, 0.0), float2(-0.5, 0.0), float2(0.0, -0.6), float2(0.0, 0.6)};
+    [unroll]
+    for (int i = 0; i < 5; ++i)
+    {
+        float2 p = mask_area.xy + spots[i] * mask_area.zw;
+        if (masked(p, bits))
+        {
+            float q = nearness(p);
+            if (q > anchor)
+            {
+                anchor = q;
+                found = true;
+            }
+        }
+    }
+    return found;
+}
+
+// A marked pixel inside the area, and about as far from the camera as the player.
+bool protected_char(float2 uv, uint bits, float anchor, bool has_anchor)
+{
+    if (!masked(uv, bits) || !in_area(uv))
+        return false;
+    if (has_anchor)
+    {
+        float q = nearness(uv);
+        if (max(q / anchor, anchor / q) > mask_depth.x)
+            return false;
+    }
+    return true;
+}
+
 // Interleaved gradient noise: spreads the taps so a few of them don't band.
 float noise(uint2 p, float f)
 {
@@ -122,22 +184,37 @@ void main(uint3 id : SV_DispatchThreadID)
 
     float4 here = source[id.xy];
 
-    // Characters, marked in the stencil.
+    // Characters, marked in the stencil, and the player's among them.
     uint bits = uint(mask_bits);
     bool mask_here = has_stencil > 0.5 && bits != 0u;
+    float anchor = 0.0;
+    bool has_anchor = mask_here && find_player(bits, anchor);
     if (mask_here && show_mask > 0.5)
     {
-        target[id.xy] = masked(uv, bits) ? lerp(here, float4(1.0, 0.0, 0.0, 1.0), 0.65) : here;
+        // Red: kept out of the blur. Blue: marked, but outside the limits, so
+        // blurred. White: the edge of the area.
+        float4 shown = here;
+        if (masked(uv, bits))
+            shown = lerp(here, float4(0.2, 0.4, 1.0, 1.0), 0.5);
+        if (protected_char(uv, bits, anchor, has_anchor))
+            shown = lerp(here, float4(1.0, 0.0, 0.0, 1.0), 0.65);
+        float2 e = (uv - mask_area.xy) / max(mask_area.zw, float2(1.0e-4, 1.0e-4));
+        if (abs(length(e) - 1.0) < 0.012)
+            shown = float4(1.0, 1.0, 1.0, 1.0);
+        target[id.xy] = shown;
         return;
     }
-    bool mask_on = mask_here && char_mode > 0.5 || (mask_here && debug > 0.5);
+    bool mask_on = mask_here && (char_mode > 0.5 || debug > 0.5);
     bool is_char = false;
     if (mask_on)
     {
         // The edge of a character is antialiased: look one pixel round.
         float2 px = 1.0 / float2(width, height);
-        is_char = masked(uv, bits) || masked(uv + float2(px.x, 0.0), bits) || masked(uv - float2(px.x, 0.0), bits) ||
-                  masked(uv + float2(0.0, px.y), bits) || masked(uv - float2(0.0, px.y), bits);
+        is_char = protected_char(uv, bits, anchor, has_anchor) ||
+                  protected_char(uv + float2(px.x, 0.0), bits, anchor, has_anchor) ||
+                  protected_char(uv - float2(px.x, 0.0), bits, anchor, has_anchor) ||
+                  protected_char(uv + float2(0.0, px.y), bits, anchor, has_anchor) ||
+                  protected_char(uv - float2(0.0, px.y), bits, anchor, has_anchor);
     }
 
     // Does a character move by itself?
@@ -196,7 +273,7 @@ void main(uint3 id : SV_DispatchThreadID)
         float t = (float(i) + 0.5 + jitter) / float(n) - 0.5;
         float2 tap_uv = uv + v * t;
         // Characters blur with characters, the world with the world.
-        float w = (mask_on && masked(tap_uv, bits) != is_char) ? 0.0 : 1.0;
+        float w = (mask_on && protected_char(tap_uv, bits, anchor, has_anchor) != is_char) ? 0.0 : 1.0;
         sum += source.SampleLevel(linear_clamp, tap_uv, 0.0).rgb * w;
         weight += w;
     }
