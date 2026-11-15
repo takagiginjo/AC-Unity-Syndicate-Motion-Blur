@@ -12,10 +12,14 @@
 //
 // That motion is the camera's alone, so anything that moves by itself, above
 // all the player's character when the camera follows it, would be blurred as if
-// it were part of the static world. To tell them apart each pixel is compared
-// with last frame's picture (t2, the TXAA history) at the place the camera says
-// it came from. A still world matches; something moving by itself does not. The
-// blur is faded out where it does not.
+// it were part of the static world. The game marks characters (people and
+// horses) in the stencil buffer. Those pixels are told apart from the world, and
+// each kind is blurred only with its own kind, so neither drags the other along.
+// A character is then either blurred like the world, kept sharp, or kept sharp
+// only while it moves by itself: its pixels are compared with last frame's
+// picture (t2, the TXAA history) at the place the camera says they came from.
+// A character standing still in the world matches; one that walks, or that the
+// camera follows, does not.
 
 cbuffer constants : register(b0)
 {
@@ -24,10 +28,10 @@ cbuffer constants : register(b0)
     float samples;    // taps along the blur
     float frame;      // changes every frame, moves the noise
     float debug;      // 1 = show the motion instead of the image
-    float protect;    // 0..1, how firmly things that move by themselves are kept out of the blur
+    float char_mode;  // 0 = characters blur like the world, 1 = sharp while they move, 2 = always sharp
     float padding0;
     float padding1;
-    float mask_bits;  // stencil bits that mark the player's character, 0 = no mask
+    float mask_bits;  // stencil bits that mark characters, 0 = no mask
     float show_mask;  // 1 = show where the mask is, instead of blurring
     float has_stencil; // 1 = the stencil texture is bound
     float padding2;
@@ -118,33 +122,33 @@ void main(uint3 id : SV_DispatchThreadID)
 
     float4 here = source[id.xy];
 
-    // The player's character, marked in the stencil: not blurred, and not
-    // dragged into the blur of the pixels around it.
+    // Characters, marked in the stencil.
     uint bits = uint(mask_bits);
-    bool mask_on = has_stencil > 0.5 && bits != 0u;
+    bool mask_here = has_stencil > 0.5 && bits != 0u;
+    if (mask_here && show_mask > 0.5)
+    {
+        target[id.xy] = masked(uv, bits) ? lerp(here, float4(1.0, 0.0, 0.0, 1.0), 0.65) : here;
+        return;
+    }
+    bool mask_on = mask_here && char_mode > 0.5 || (mask_here && debug > 0.5);
+    bool is_char = false;
     if (mask_on)
     {
-        bool center = masked(uv, bits);
-        if (show_mask > 0.5)
-        {
-            target[id.xy] = center ? lerp(here, float4(1.0, 0.0, 0.0, 1.0), 0.65) : here;
-            return;
-        }
-        // The edge of the character is antialiased: look one pixel round.
+        // The edge of a character is antialiased: look one pixel round.
         float2 px = 1.0 / float2(width, height);
-        if (center || masked(uv + float2(px.x, 0.0), bits) || masked(uv - float2(px.x, 0.0), bits) ||
-            masked(uv + float2(0.0, px.y), bits) || masked(uv - float2(0.0, px.y), bits))
-        {
-            target[id.xy] = here;
-            return;
-        }
+        is_char = masked(uv, bits) || masked(uv + float2(px.x, 0.0), bits) || masked(uv - float2(px.x, 0.0), bits) ||
+                  masked(uv + float2(0.0, px.y), bits) || masked(uv - float2(0.0, px.y), bits);
     }
 
-    // Is this pixel part of the still world, or does it move by itself?
+    // Does a character move by itself?
     float emax = 0.0;
-    float e1 = lerp(0.5, 0.05, protect);
     float still = 1.0;
-    if (protect > 0.0)
+    const float e1 = 0.15;
+    if (is_char && char_mode > 1.5)
+    {
+        still = 0.0;
+    }
+    else if (is_char && char_mode > 0.5)
     {
         emax = moving_error(int2(id.xy), uv, m);
         int2 size = int2(int(width) - 1, int(height) - 1);
@@ -161,8 +165,8 @@ void main(uint3 id : SV_DispatchThreadID)
     if (debug > 0.5)
     {
         // Red and green: how far the pixel moved sideways and up or down.
-        // Blue: how sure it is that the pixel moves by itself.
-        target[id.xy] = float4(saturate(abs(m) * 20.0), saturate(emax / max(e1, 1.0e-4)), 1.0);
+        // Blue: how sure it is that a character pixel moves by itself.
+        target[id.xy] = float4(saturate(abs(m) * 20.0), saturate(emax / e1), 1.0);
         return;
     }
 
@@ -191,8 +195,8 @@ void main(uint3 id : SV_DispatchThreadID)
         // the noise inside its own slot.
         float t = (float(i) + 0.5 + jitter) / float(n) - 0.5;
         float2 tap_uv = uv + v * t;
-        // A tap that lands on the character would drag it into the background.
-        float w = (mask_on && masked(tap_uv, bits)) ? 0.0 : 1.0;
+        // Characters blur with characters, the world with the world.
+        float w = (mask_on && masked(tap_uv, bits) != is_char) ? 0.0 : 1.0;
         sum += source.SampleLevel(linear_clamp, tap_uv, 0.0).rgb * w;
         weight += w;
     }

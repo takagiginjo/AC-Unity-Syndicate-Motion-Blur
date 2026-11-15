@@ -15,8 +15,9 @@
 //      game's own TXAA shader does it, and copied back. Pixels that do not
 //      match last frame where the camera says they were (the player's
 //      character, other people, carriages) are kept out of the blur.
-//   The player's character can be kept out of the blur with the scene's
-//   stencil buffer: the overlay finds which stencil bits mark it.
+//   Characters (people and horses) are marked in the scene's stencil buffer.
+//   They can be blurred like the world, kept sharp, or kept sharp only while
+//   they move by themselves; the overlay finds which stencil bits mark them.
 //   4. The TXAA draw of the next frame reads this frame's result as its
 //      history. Before it does, the unblurred copy is put back, so the blur is
 //      never fed back into the game's own filter.
@@ -53,6 +54,10 @@ using namespace reshade::api;
 #ifndef ACMB_GAME
 #define ACMB_GAME "Syndicate and Unity"
 #endif
+// The stencil bits that mark characters. Found in Syndicate; Unity may differ.
+#ifndef ACMB_MASK_DEFAULT
+#define ACMB_MASK_DEFAULT 0
+#endif
 
 extern "C" __declspec(dllexport) const char *NAME = "Motion Blur (" ACMB_GAME ")";
 extern "C" __declspec(dllexport) const char *DESCRIPTION =
@@ -71,8 +76,8 @@ struct settings
     std::atomic<float> strength{0.5f}; // 0..1, share of the top setting
     std::atomic<float> scale{0.5f};    // 0..1, share of the top setting; multiplies the strength
     std::atomic<float> limit{0.02f};   // longest blur, fraction of the screen height: 1, 2 or 3%
-    std::atomic<float> protect{0.0f};  // 0..1, how firmly things that move by themselves are kept out
-    std::atomic<int> mask_bits{0};     // stencil bits that mark the player's character, 0 = no mask
+    std::atomic<int> char_mode{1};     // 0 = blur like the world, 1 = sharp while moving, 2 = always sharp
+    std::atomic<int> mask_bits{ACMB_MASK_DEFAULT}; // stencil bits that mark characters, 0 = no mask
     std::atomic<bool> show_mask{false}; // show where the mask is
     std::atomic<bool> debug{false};    // show the motion instead of the image
 };
@@ -80,12 +85,12 @@ static settings g_settings;
 
 static void load_settings()
 {
-    int enabled = 1, strength = 50, scale = 50, limit = 2, protect = 0, mask = 0, show_mask = 0, debug = 0;
+    int enabled = 1, strength = 50, scale = 50, limit = 2, char_mode = 1, mask = ACMB_MASK_DEFAULT, show_mask = 0, debug = 0;
     reshade::get_config_value(nullptr, SECTION, "Enabled", enabled);
     reshade::get_config_value(nullptr, SECTION, "MotionBlurPercent", strength);
     reshade::get_config_value(nullptr, SECTION, "MotionScalePercent", scale);
     reshade::get_config_value(nullptr, SECTION, "MotionBlurLimit", limit);
-    reshade::get_config_value(nullptr, SECTION, "MovingObjects", protect);
+    reshade::get_config_value(nullptr, SECTION, "CharacterMode", char_mode);
     reshade::get_config_value(nullptr, SECTION, "CharacterStencil", mask);
     reshade::get_config_value(nullptr, SECTION, "ShowMask", show_mask);
     reshade::get_config_value(nullptr, SECTION, "Debug", debug);
@@ -93,7 +98,7 @@ static void load_settings()
     g_settings.strength = float(std::clamp(strength, 0, 100)) / 100.0f;
     g_settings.scale = float(std::clamp(scale, 10, 100)) / 100.0f;
     g_settings.limit = float(std::clamp(limit, 1, 3)) / 100.0f;
-    g_settings.protect = float(std::clamp(protect, 0, 100)) / 100.0f;
+    g_settings.char_mode = std::clamp(char_mode, 0, 2);
     g_settings.mask_bits = std::clamp(mask, 0, 255);
     g_settings.show_mask = show_mask != 0;
     g_settings.debug = debug != 0;
@@ -624,7 +629,12 @@ static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FO
     // A change of device can drop everything.
     if (!g_depth || !g_cbcopy)
         return;
-    const bool protect = g_settings.protect > 0.0f && g_history;
+    // Characters kept sharp only while they move need last frame's picture;
+    // without it they stay sharp.
+    int char_mode = g_settings.char_mode;
+    if (char_mode == 1 && !g_history)
+        char_mode = 2;
+    const bool history_needed = char_mode == 1;
 
     // Constants first, so that nothing is saved before a failure could leave.
     const float constants[12] = {strength,
@@ -632,7 +642,7 @@ static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FO
                                 float(SAMPLES),
                                 float(g_frame % 64),
                                 debug ? 1.0f : 0.0f,
-                                protect ? float(g_settings.protect) : 0.0f,
+                                float(char_mode),
                                 0.0f,
                                 0.0f,
                                 float(g_settings.mask_bits.load()),
@@ -664,7 +674,7 @@ static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FO
 
     ctx->CopyResource(g_src.Get(), tex);
 
-    ID3D11ShaderResourceView *srvs[4] = {g_src_srv.Get(), g_depth.Get(), protect ? g_history.Get() : nullptr,
+    ID3D11ShaderResourceView *srvs[4] = {g_src_srv.Get(), g_depth.Get(), history_needed ? g_history.Get() : nullptr,
                                          g_stencil.Get()};
     ID3D11UnorderedAccessView *uav = g_dst_uav.Get();
     ID3D11Buffer *cbs[2] = {g_cb.Get(), g_cbcopy.Get()};
@@ -803,10 +813,10 @@ static void on_destroy_device(device *dev)
 static void on_init_effect_runtime(effect_runtime *)
 {
     load_settings();
-    mb_log("settings: %s, motion blur %d%%, scale %d%%, longest blur %d%%, moving objects %d%%, character stencil %d, debug %d",
+    mb_log("settings: %s, motion blur %d%%, scale %d%%, longest blur %d%%, characters %d, character stencil %d, debug %d",
            g_settings.enabled ? "on" : "off", int(std::lround(g_settings.strength * 100.0f)),
            int(std::lround(g_settings.scale * 100.0f)), int(std::lround(g_settings.limit * 100.0f)),
-           int(std::lround(g_settings.protect * 100.0f)), g_settings.mask_bits.load(), g_settings.debug ? 1 : 0);
+           g_settings.char_mode.load(), g_settings.mask_bits.load(), g_settings.debug ? 1 : 0);
 }
 
 static void on_present(effect_runtime *)
@@ -863,15 +873,17 @@ static void draw_window(effect_runtime *)
         ImGui::SetTooltip("The longest streak a fast camera turn can make, as a share of the screen height. "
                           "Higher settings smear more.");
 
-    int protect = int(std::lround(g_settings.protect * 100.0f));
-    if (ImGui::SliderInt("Moving objects", &protect, 0, 100, "%d%%"))
+    int chars = g_settings.char_mode;
+    if (ImGui::Combo("Characters", &chars, "Blur like the world\0Sharp while moving\0Always sharp\0"))
     {
-        g_settings.protect = float(protect) / 100.0f;
-        reshade::set_config_value(nullptr, SECTION, "MovingObjects", protect);
+        g_settings.char_mode = chars;
+        reshade::set_config_value(nullptr, SECTION, "CharacterMode", chars);
     }
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Keeps your character, other people and carriages out of the blur. Only the still world "
-                          "is blurred by the camera. 0 blurs everything, higher keeps more things sharp.");
+        ImGui::SetTooltip("People and horses are marked in the game's stencil. The camera's motion is wrong for "
+                          "anything that moves by itself, your character most of all when the camera follows it. "
+                          "Sharp while moving: blurred only when standing still in the world. "
+                          "Needs the right Character mask.");
 
     int mask = g_settings.mask_bits;
     if (ImGui::SliderInt("Character mask", &mask, 0, 255))
@@ -880,9 +892,8 @@ static void draw_window(effect_runtime *)
         reshade::set_config_value(nullptr, SECTION, "CharacterStencil", mask);
     }
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Stencil bits that mark your character, so it is not blurred. 0 = off. "
-                          "Tick 'Show the mask' and try 1, 2, 4, 8, 16, 32, 64, 128 (Ctrl+click to type): "
-                          "the value that turns your character red is the one.");
+        ImGui::SetTooltip("Stencil bits that mark characters (people and horses). 0 = off. Tick 'Show the mask' "
+                          "to see them in red; try 1, 2, 4, 8, 16, 32, 64, 128 (Ctrl+click to type).");
     bool show = g_settings.show_mask;
     if (ImGui::Checkbox("Show the mask", &show))
     {
@@ -914,7 +925,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
         if (!reshade::register_addon(module))
             return FALSE;
         open_log(module);
-        mb_log("Motion Blur (%s) v3 loaded", ACMB_GAME);
+        mb_log("Motion Blur (%s) v4 loaded", ACMB_GAME);
         reshade::register_event<reshade::addon_event::init_device>(on_init_device);
         reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
         reshade::register_event<reshade::addon_event::init_pipeline>(on_init_pipeline);

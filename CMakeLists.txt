@@ -21,17 +21,19 @@ add_custom_command(
 
 # One source, one add-on per game. The leading 00- makes ReShade load the
 # add-on first.
-function(add_txaablur target output game)
+function(add_txaablur target output game mask)
     add_library(${target} SHARED src/txaablur.cpp ${header})
     target_include_directories(${target} PRIVATE
         deps/reshade/include
         deps/imgui
         ${CMAKE_CURRENT_BINARY_DIR}/shaders)
     target_link_libraries(${target} PRIVATE d3d11 dxgi d3dcompiler)
-    target_compile_definitions(${target} PRIVATE UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS "ACMB_GAME=\"${game}\"")
+    target_compile_definitions(${target} PRIVATE UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS "ACMB_GAME=\"${game}\"" ACMB_MASK_DEFAULT=${mask})
     target_compile_options(${target} PRIVATE /W3 /utf-8)
     set_target_properties(${target} PROPERTIES OUTPUT_NAME ${output} SUFFIX ".addon64")
 endfunction()
 
-add_txaablur(mb_syndicate "00-ACSyndicate-MotionBlur" "Syndicate")
-add_txaablur(mb_unity "00-ACUnity-MotionBlur" "Unity")
+# The stencil bits that mark characters were found in Syndicate. Unity is
+# left off until its own are found with "Show the mask".
+add_txaablur(mb_syndicate "00-ACSyndicate-MotionBlur" "Syndicate" 154)
+add_txaablur(mb_unity "00-ACUnity-MotionBlur" "Unity" 0)
