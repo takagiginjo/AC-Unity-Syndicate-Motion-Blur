@@ -80,6 +80,7 @@ struct settings
                                        // 2 = all that move by themselves stay sharp, 3 = always sharp
     std::atomic<int> mask_bits{ACMB_MASK_DEFAULT}; // stencil bits that mark characters, 0 = no mask
     std::atomic<bool> show_mask{false}; // show where the mask is
+    std::atomic<bool> debug{false};     // show the motion instead of the image
 };
 static settings g_settings;
 
