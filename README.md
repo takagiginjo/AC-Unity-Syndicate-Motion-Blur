@@ -1,5 +1,8 @@
 # Probe for Assassin's Creed Unity and Syndicate
 
+> **Status: Experimental / Learning purposes.** This repository contains research and diagnostic tools, not a production-ready motion blur mod.
+
+
 A ReShade add-on that changes nothing in the game. It writes a log of what the
 game does with TXAA and motion vectors, and saves the shaders that mention
 motion, velocity, temporal, TXAA, TAA, reprojection, jitter or history next to
