@@ -25,7 +25,6 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
-#define ImTextureID ImU64
 #include <imgui.h>
 #include <reshade.hpp>
 
@@ -870,36 +869,55 @@ static void draw_window(effect_runtime *)
 
 //----------------------------------------------------------------------------
 
-BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
+extern "C" __declspec(dllexport) bool AddonInit(HMODULE module, HMODULE reshade_module)
 {
-    switch (reason)
-    {
-    case DLL_PROCESS_ATTACH:
-    {
-        wchar_t exe[32768]{};GetModuleFileNameW(nullptr,exe,32768);if(_wcsicmp(wcsrchr(exe,L'\\')?wcsrchr(exe,L'\\')+1:exe,L"ACS.exe")!=0)return FALSE;
-        if (!reshade::register_addon(module))
-            return FALSE;
-        open_log(module);
-        mb_log("Vector Motion Blur (%s) experimental v0.1 loaded", ACMB_GAME);
-        reshade::register_event<reshade::addon_event::init_device>(on_init_device);
-        reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
-        reshade::register_event<reshade::addon_event::init_pipeline>(on_init_pipeline);
-        reshade::register_event<reshade::addon_event::destroy_pipeline>(on_destroy_pipeline);
-        reshade::register_event<reshade::addon_event::draw>(on_draw);
-        reshade::register_event<reshade::addon_event::draw_indexed>(on_draw_indexed);
-        reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(on_draw_indirect);
-        reshade::register_event<reshade::addon_event::dispatch>(on_dispatch);
-        reshade::register_event<reshade::addon_event::close_command_list>(on_close_command_list);
-        reshade::register_event<reshade::addon_event::init_effect_runtime>(on_init_effect_runtime);
-        reshade::register_event<reshade::addon_event::reshade_present>(on_present);
-        reshade::register_overlay("Vector Motion Blur", draw_window);
-        break;
-    }
-    case DLL_PROCESS_DETACH:
-        reshade::unregister_addon(module);
-        if (g_log)
-            fclose(g_log);
-        break;
-    }
-    return TRUE;
+    wchar_t exe[32768]{};GetModuleFileNameW(nullptr,exe,32768);
+    const wchar_t* name=wcsrchr(exe,L'\\');name=name?name+1:exe;
+    if(_wcsicmp(name,L"ACS.exe")!=0)return false;
+    if(!reshade::register_addon(module,reshade_module))return false;
+    open_log(module);
+    mb_log("ACS Vector Motion Blur v0.1a explicit initialization");
+    reshade::register_event<reshade::addon_event::init_device>(on_init_device);
+    mb_log("registered init_device");
+    reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
+    mb_log("registered destroy_device");
+    reshade::register_event<reshade::addon_event::init_pipeline>(on_init_pipeline);
+    mb_log("registered init_pipeline");
+    reshade::register_event<reshade::addon_event::destroy_pipeline>(on_destroy_pipeline);
+    mb_log("registered destroy_pipeline");
+    reshade::register_event<reshade::addon_event::draw>(on_draw);
+    mb_log("registered draw");
+    reshade::register_event<reshade::addon_event::draw_indexed>(on_draw_indexed);
+    mb_log("registered draw_indexed");
+    reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(on_draw_indirect);
+    mb_log("registered draw_or_dispatch_indirect");
+    reshade::register_event<reshade::addon_event::dispatch>(on_dispatch);
+    mb_log("registered dispatch");
+    reshade::register_event<reshade::addon_event::close_command_list>(on_close_command_list);
+    mb_log("registered close_command_list");
+    reshade::register_event<reshade::addon_event::init_effect_runtime>(on_init_effect_runtime);
+    mb_log("registered init_effect_runtime");
+    reshade::register_event<reshade::addon_event::reshade_present>(on_present);
+    mb_log("registered reshade_present");
+    reshade::register_overlay("Vector Motion Blur",draw_window);
+    mb_log("overlay registered; initialization complete");
+    return true;
+}
+extern "C" __declspec(dllexport) void AddonUninit(HMODULE module, HMODULE reshade_module)
+{
+    reshade::unregister_overlay("Vector Motion Blur",draw_window);
+    reshade::unregister_event<reshade::addon_event::reshade_present>(on_present);
+    reshade::unregister_event<reshade::addon_event::init_effect_runtime>(on_init_effect_runtime);
+    reshade::unregister_event<reshade::addon_event::close_command_list>(on_close_command_list);
+    reshade::unregister_event<reshade::addon_event::dispatch>(on_dispatch);
+    reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(on_draw_indirect);
+    reshade::unregister_event<reshade::addon_event::draw_indexed>(on_draw_indexed);
+    reshade::unregister_event<reshade::addon_event::draw>(on_draw);
+    reshade::unregister_event<reshade::addon_event::destroy_pipeline>(on_destroy_pipeline);
+    reshade::unregister_event<reshade::addon_event::init_pipeline>(on_init_pipeline);
+    reshade::unregister_event<reshade::addon_event::destroy_device>(on_destroy_device);
+    reshade::unregister_event<reshade::addon_event::init_device>(on_init_device);
+    {std::lock_guard<std::mutex> lock(g_state_mutex);release_resources();}
+    if(g_log){fclose(g_log);g_log=nullptr;}
+    reshade::unregister_addon(module,reshade_module);
 }
