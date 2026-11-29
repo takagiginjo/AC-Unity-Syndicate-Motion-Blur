@@ -57,6 +57,26 @@ std::unordered_map<std::string,uint64_t> target_draws;
 bool full_capture=false;
 using Microsoft::WRL::ComPtr;
 ComPtr<ID3D11Texture2D> velocity_target;
+std::unordered_set<uint64_t> source_ids;
+std::unordered_map<std::string,uint64_t> writer_counts;
+std::unordered_set<std::string> sources_seen;
+std::unordered_map<std::string,std::vector<unsigned char>> shader_bytes;
+std::unordered_set<std::string> writer_dumped;
+unsigned writer_drops=0;
+std::string native_key(void* shader,const char* prefix){
+ auto it=pipelines.find(reinterpret_cast<uintptr_t>(shader));
+ if(it!=pipelines.end())for(auto& k:it->second)if(k.starts_with(prefix))return k;
+ return "unknown";
+}
+void dump_writer(const std::string& k){
+ if(writer_dumped.size()>=512||writer_dumped.count(k))return;
+ auto it=shader_bytes.find(k);if(it==shader_bytes.end())return;
+ writer_dumped.insert(k);
+ auto& bytes=it->second;std::ofstream b(output/(k+".cso"),std::ios::binary);b.write(reinterpret_cast<const char*>(bytes.data()),bytes.size());
+ ComPtr<ID3DBlob> dis;if(SUCCEEDED(D3DDisassemble(bytes.data(),bytes.size(),D3D_DISASM_ENABLE_INSTRUCTION_NUMBERING,nullptr,dis.GetAddressOf()))){
+ std::ofstream f(output/(k+".asm"),std::ios::binary);f.write(static_cast<const char*>(dis->GetBufferPointer()),dis->GetBufferSize());}
+}
+
 std::unordered_set<std::string> resource_edges;
 bool snapshot_pending=false;
 bool dump_all=false;
@@ -130,6 +150,7 @@ void InitPipeline(device* dev, pipeline_layout, uint32_t count, const pipeline_s
                 keys.emplace_back(name);
                 if (dumped.contains(name)) continue;
                 dumped.insert(name);
+                if(std::string(kind)=="ps"||std::string(kind)=="vs") {auto p=static_cast<const unsigned char*>(s.code);shader_bytes[name]=std::vector<unsigned char>(p,p+s.code_size);}
                 // Discover named motion-vector SRVs through reflection, independent of the hash.
                 ID3D11ShaderReflection* refl=nullptr;
                 if(SUCCEEDED(D3DReflect(s.code,s.code_size,IID_ID3D11ShaderReflection,reinterpret_cast<void**>(&refl)))){
@@ -189,7 +210,42 @@ void Snapshot(command_list* cmd,bool compute){
     auto id=cmd->get_native();
     auto* ctx=reinterpret_cast<ID3D11DeviceContext*>(id);
     if(!ctx)return;
-    const std::string key=compute?current_cs[id]:current_ps[id];
+    // Match actual native shaders, not last bind-event labels.
+    ComPtr<ID3D11PixelShader> actual_ps;ComPtr<ID3D11VertexShader> actual_vs;ComPtr<ID3D11ComputeShader> actual_cs;
+    if(compute)ctx->CSGetShader(actual_cs.GetAddressOf(),nullptr,nullptr);
+    else {ctx->PSGetShader(actual_ps.GetAddressOf(),nullptr,nullptr);ctx->VSGetShader(actual_vs.GetAddressOf(),nullptr,nullptr);}
+    const std::string key=compute?native_key(actual_cs.Get(),"cs_"):native_key(actual_ps.Get(),"ps_");
+    const std::string vs=native_key(actual_vs.Get(),"vs_");
+    // Discover the real MSAA input of extraction. Log all bound texture slots
+    // rather than assuming a particular slot/format.
+    if(!compute&&key=="ps_5BB5BF0A_676"){
+      ID3D11ShaderResourceView* inputs[16]{};ctx->PSGetShaderResources(0,16,inputs);
+      for(unsigned i=0;i<16;++i)if(inputs[i]){
+        ComPtr<ID3D11Resource> res;inputs[i]->GetResource(res.GetAddressOf());inputs[i]->Release();
+        ComPtr<ID3D11Texture2D> tex;if(!res||FAILED(res.As(&tex)))continue;
+        D3D11_TEXTURE2D_DESC td{};tex->GetDesc(&td);
+        if(td.SampleDesc.Count<2||td.Width<640||td.Height<360)continue;
+        auto rid=reinterpret_cast<uintptr_t>(res.Get());source_ids.insert(rid);
+        std::string line=std::string(phase)+","+std::to_string(rid)+","+std::to_string(i)+","+std::to_string(td.Width)+","+std::to_string(td.Height)+","+std::to_string(unsigned(td.Format))+","+std::to_string(td.SampleDesc.Count);
+        if(sources_seen.insert(line).second){std::ofstream f(output/"extraction_sources.csv",std::ios::app);f<<line<<'\n';}
+      }
+    }
+    // Record full-size multisampled RT writers BEFORE source discovery too.
+    // Offline join on source resource identity, not format alone.
+    if(!compute){
+      ID3D11RenderTargetView* rt[8]{};ctx->OMGetRenderTargets(8,rt,nullptr);
+      for(unsigned i=0;i<8;++i)if(rt[i]){
+        ComPtr<ID3D11Resource> res;rt[i]->GetResource(res.GetAddressOf());rt[i]->Release();
+        ComPtr<ID3D11Texture2D> tex;if(!res||FAILED(res.As(&tex)))continue;
+        D3D11_TEXTURE2D_DESC td{};tex->GetDesc(&td);
+        if(td.SampleDesc.Count<2||td.Width<640||td.Height<360)continue;
+        auto rid=reinterpret_cast<uintptr_t>(res.Get());
+        std::string line=std::string(phase)+","+std::to_string(rid)+","+std::to_string(i)+","+key+","+vs+","+std::to_string(unsigned(td.Format))+","+std::to_string(td.SampleDesc.Count)+","+(ctx->GetType()==D3D11_DEVICE_CONTEXT_IMMEDIATE?"immediate":"deferred");
+        auto it=writer_counts.find(line);if(it!=writer_counts.end())++it->second;
+        else if(writer_counts.size()<60000)writer_counts.emplace(line,1);else ++writer_drops;
+        if(source_ids.count(rid)){dump_writer(key);dump_writer(vs);}
+      }
+    }
     if(key.empty())return;
     bool targeted=known(key)||(!compute&&known(current_vs[id]));
     if(targeted)++target_draws[std::string(phase)+","+key];
@@ -202,7 +258,7 @@ void Snapshot(command_list* cmd,bool compute){
             }
         }
     }
-    if(!targeted&&!full_capture&&!velocity_target)return;
+    if(!targeted&&!full_capture)return;
     if(snapshots.size()>=60000)return;
     ID3D11ShaderResourceView* srvs[128]{};
     if(compute)ctx->CSGetShaderResources(0,128,srvs);else ctx->PSGetShaderResources(0,128,srvs);
@@ -321,6 +377,19 @@ void Present(command_queue*,swapchain* sw,const rect*,const rect*,uint32_t,const
     }
 }
 void Save() {
+    // Dump shaders for writers seen before discovery, too.
+    {std::ofstream f(output/"msaa_writers.csv",std::ios::app);
+    for(const auto& [k,n]:writer_counts){
+      f<<k<<','<<n<<'\n';
+      auto a=k.find(',');auto b=k.find(',',a+1);auto d=k.find(',',b+1);auto e=k.find(',',d+1);auto g=k.find(',',e+1);
+      if(a!=std::string::npos&&b!=std::string::npos&&d!=std::string::npos&&e!=std::string::npos&&g!=std::string::npos){
+        auto rid=std::stoull(k.substr(a+1,b-a-1));
+        if(source_ids.count(rid)){dump_writer(k.substr(d+1,e-d-1));dump_writer(k.substr(e+1,g-e-1));}
+      }
+    }
+    writer_counts.clear();
+    note("writer signature drops="+std::to_string(writer_drops));writer_drops=0;}
+
     {std::ofstream tf(output/"target_draws.csv",std::ios::app);
     for(const auto& [k,n]:target_draws)tf<<k<<','<<n<<'\n';
     target_draws.clear();}
@@ -334,6 +403,7 @@ void Overlay(effect_runtime*) {
     ImGui::Checkbox("Full producer/consumer capture (slower)",&full_capture);
     ImGui::Text("Camera target: %s | Resource edges: %zu",velocity_target?"found":"waiting",resource_edges.size());
     if(ImGui::Button("Arm capture (60 presents delay)")){snapshot_pending=true;arm_tick=present_ticks;captured_phases.clear();}
+    ImGui::Text("MSAA extraction inputs: %zu | writer signatures: %zu",source_ids.size(),writer_counts.size());
     ImGui::Text("Pending GPU captures: %zu",pending.size());
     ImGui::Text("Snapshots: %u%s",capture_serial,snapshot_pending?" (pending)":"");
     for(const auto& [k,n]:target_draws)ImGui::Text("%s: %llu",k.c_str(),static_cast<unsigned long long>(n));
@@ -350,7 +420,7 @@ void Overlay(effect_runtime*) {
     if(ImGui::Button("Motion blur off")) begin("blur_off");
     if(ImGui::Button("Motion blur on")) begin("blur_on");
     if(ImGui::Button("Stop and save")) { Save(); capture=false;snapshot_pending=false; }
-    ImGui::TextUnformatted("Output: %LOCALAPPDATA%\\AnvilShaderProbe\\<game executable>");
+    ImGui::TextUnformatted("Output: %LOCALAPPDATA%\\AnvilShaderProbe-v0.5\\<game executable>");
 }
 }
 extern "C" __declspec(dllexport) const char* NAME="AnvilNext DX11 Shader Probe";
@@ -363,7 +433,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon, HMODULE reshade_m
         const DWORD m=GetModuleFileNameW(nullptr,exe,32768);
         if(!n || n>=32768 || !m || m>=32768) throw std::runtime_error("path");
         if(_wcsicmp(fs::path(exe).filename().c_str(),L"ACS.exe")!=0 && _wcsicmp(fs::path(exe).filename().c_str(),L"ACU.exe")!=0) throw std::runtime_error("unsupported executable");
-        output=fs::path(local)/L"AnvilShaderProbe-v0.4"/fs::path(exe).stem();
+        output=fs::path(local)/L"AnvilShaderProbe-v0.5"/fs::path(exe).stem();
         fs::create_directories(output);
         if(!fs::exists(output/"phase_counts.csv")) {std::ofstream f(output/"phase_counts.csv"); f<<"phase,shader,bind_count\n";}
     } catch (...) { reshade::unregister_addon(addon,reshade_module); return false; }
@@ -381,7 +451,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon, HMODULE reshade_m
     reshade::register_event<Event::present>(Present);
     reshade::register_event<Event::draw_or_dispatch_indirect>(Indirect);
     reshade::register_overlay("Anvil Shader Probe",Overlay);
-    reshade::log::message(reshade::log::level::info,"[AnvilProbe] v0.4 loaded. DX11 read-only capture enabled.");
+    reshade::log::message(reshade::log::level::info,"[AnvilProbe] v0.5 loaded. DX11 read-only capture enabled.");
     return true;
 }
 extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon, HMODULE reshade_module) {
