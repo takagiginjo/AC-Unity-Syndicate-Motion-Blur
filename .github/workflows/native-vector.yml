@@ -19,7 +19,7 @@ jobs:
           $fxc=Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/fxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
           & $fxc.FullName /nologo /T cs_5_0 /E main /O3 /Fh src/motionblur.h /Vn motionblur_cs shaders/native_vector.hlsl
           if ($LASTEXITCODE) { throw 'Shader failed' }
-          cl.exe /nologo /std:c++20 /EHsc /O2 /MT /LD "/I$sdk" "/I$sdk/deps/imgui" /Isrc src/native_vector.cpp d3d11.lib d3dcompiler.lib user32.lib /link /MACHINE:X64 /OUT:ACSVectorMotionBlur.addon64
+          cl.exe /nologo /std:c++20 /EHsc /O2 /MT /LD "/I$sdk" "/I$sdk/include" "/I$sdk/deps/imgui" /Isrc src/native_vector.cpp d3d11.lib d3dcompiler.lib user32.lib /link /MACHINE:X64 /OUT:ACSVectorMotionBlur.addon64
           if ($LASTEXITCODE) { throw 'Build failed' }
       - uses: actions/upload-artifact@v4
         with:

@@ -42,6 +42,8 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
+#include <cstdint>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
@@ -873,6 +875,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
     switch (reason)
     {
     case DLL_PROCESS_ATTACH:
+    {
         wchar_t exe[32768]{};GetModuleFileNameW(nullptr,exe,32768);if(_wcsicmp(wcsrchr(exe,L'\\')?wcsrchr(exe,L'\\')+1:exe,L"ACS.exe")!=0)return FALSE;
         if (!reshade::register_addon(module))
             return FALSE;
@@ -891,6 +894,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
         reshade::register_event<reshade::addon_event::reshade_present>(on_present);
         reshade::register_overlay("Vector Motion Blur", draw_window);
         break;
+    }
     case DLL_PROCESS_DETACH:
         reshade::unregister_addon(module);
         if (g_log)
