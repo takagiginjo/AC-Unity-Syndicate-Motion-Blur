@@ -254,6 +254,8 @@ static ComPtr<ID3D11ShaderResourceView> vector_srv;
 static ID3D11DeviceContext* vector_ctx=nullptr;
 static unsigned vector_count=0,vector_frame=~0u;
 static int decode_mode=0;
+static int rejection=60,near_protection=65;
+static bool reverse_depth=false;
 static ID3D11DeviceContext *g_pending_ctx = nullptr; // the context the TXAA draw was on
 
 struct statistics
@@ -613,6 +615,8 @@ static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FO
         char_mode = 3;
     const bool history_needed = char_mode == 1 || char_mode == 2;
 
+    bool depth_ok=false;
+    if(g_depth){D3D11_SHADER_RESOURCE_VIEW_DESC sv{};g_depth->GetDesc(&sv);ComPtr<ID3D11Resource> dr;g_depth->GetResource(dr.GetAddressOf());ComPtr<ID3D11Texture2D> dt;if(dr&&SUCCEEDED(dr.As(&dt))){D3D11_TEXTURE2D_DESC dd{};dt->GetDesc(&dd);depth_ok=sv.ViewDimension==D3D11_SRV_DIMENSION_TEXTURE2D&&sv.Format==DXGI_FORMAT_R32_FLOAT&&dd.Width==desc.Width&&dd.Height==desc.Height&&dd.SampleDesc.Count==1;}}
     // Constants first, so that nothing is saved before a failure could leave.
     const float constants[12] = {strength,
                                 g_settings.limit.load(),
@@ -622,10 +626,10 @@ static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FO
                                 float(decode_mode),
                                 0.0f,
                                 0.0f,
-                                float(g_settings.mask_bits.load()),
-                                g_settings.show_mask ? 1.0f : 0.0f,
-                                g_stencil ? 1.0f : 0.0f,
-                                0.0f};
+                                rejection*.01f,
+                                near_protection*.01f,
+                                depth_ok?1.f:0.f,
+                                reverse_depth?1.f:0.f};
     D3D11_MAPPED_SUBRESOURCE mapped = {};
     if (FAILED(ctx->Map(g_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
     {
@@ -651,7 +655,7 @@ static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FO
 
     ctx->CopyResource(g_src.Get(), tex);
 
-    ID3D11ShaderResourceView *srvs[4] = {g_src_srv.Get(), vector_srv.Get(), nullptr, nullptr};
+    ID3D11ShaderResourceView *srvs[4] = {g_src_srv.Get(), vector_srv.Get(), depth_ok?g_depth.Get():nullptr, nullptr};
     ID3D11UnorderedAccessView *uav = g_dst_uav.Get();
     ID3D11Buffer *cbs[2] = {g_cb.Get(), g_cbcopy.Get()};
     ID3D11SamplerState *smp = g_sampler.Get();
@@ -852,6 +856,9 @@ static void draw_window(effect_runtime *)
                           "Higher settings smear more.");
 
     ImGui::Combo("Velocity decoding (experimental)",&decode_mode,"Signed square\0Linear RG\0Raw channels\0");
+    ImGui::SliderInt("Motion rejection",&rejection,0,100,"%d%%");
+    ImGui::SliderInt("Near-surface protection",&near_protection,0,100,"%d%%");
+    ImGui::Checkbox("Reverse depth (if needed)",&reverse_depth);
     ImGui::Text("Extraction copies: %u",vector_count);
     bool debug = g_settings.debug;
     if (ImGui::Checkbox("Show motion (debug)", &debug))
@@ -876,7 +883,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE module, HMODULE reshade_
     if(_wcsicmp(name,L"ACS.exe")!=0)return false;
     if(!reshade::register_addon(module,reshade_module))return false;
     open_log(module);
-    mb_log("ACS Vector Motion Blur v0.1a explicit initialization");
+    mb_log("ACS Vector Motion Blur v0.2 explicit initialization");
     reshade::register_event<reshade::addon_event::init_device>(on_init_device);
     mb_log("registered init_device");
     reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
