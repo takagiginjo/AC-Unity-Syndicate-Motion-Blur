@@ -1,0 +1,29 @@
+name: Build Unity Syndicate Shader Probe
+on:
+  workflow_dispatch:
+  push:
+    branches: [experiment/independent-velocity]
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Fetch ReShade SDK
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch v6.8.0 --recurse-submodules --shallow-submodules https://github.com/crosire/reshade.git "$env:RUNNER_TEMP/reshade"
+          if ($LASTEXITCODE) { throw 'ReShade clone failed' }
+      - name: Compile probe
+        shell: pwsh
+        run: |
+          $sdk = "$env:RUNNER_TEMP/reshade"
+          cl.exe /nologo /std:c++20 /EHsc /O2 /MT /LD /DNOMINMAX /DWIN32_LEAN_AND_MEAN "/I$sdk" "/I$sdk/deps/imgui" src/velocity_probe.cpp d3dcompiler.lib d3d11.lib user32.lib /link /MACHINE:X64 /OUT:AnvilShaderProbe.addon64
+          if ($LASTEXITCODE) { throw 'Compilation failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AnvilShaderProbe-v0.1-x64
+          path: AnvilShaderProbe.addon64
+          if-no-files-found: error
