@@ -1,6 +1,8 @@
 #include <windows.h>
 #include <d3dcompiler.h>
 #include <d3d11.h>
+#include <cmath>
+#include <algorithm>
 #include <d3d11shader.h>
 #include <wrl/client.h>
 #include <imgui.h>
@@ -49,8 +51,16 @@ std::unordered_set<std::string> snapshots;
 std::unordered_map<std::string,std::vector<unsigned>> velocity_slots;
 std::unordered_map<std::string,uint64_t> target_draws;
 bool full_capture=false;
+using Microsoft::WRL::ComPtr;
+ComPtr<ID3D11Texture2D> velocity_target;
+std::unordered_set<std::string> resource_edges;
+bool snapshot_pending=false;
+unsigned capture_serial=0;
+bool cameraProducer(const std::string& k){
+ return k=="ps_01FF6051_2724"||k=="ps_C4DCA4EC_2724"||k=="ps_D263AFB1_2724";
+}
 bool known(const std::string& k){
- return k=="ps_812BDDA6_3760"||k=="ps_46382505_3676"||k=="vs_470AA601_1404"||k=="ps_FBB22BA0_912"||velocity_slots.count(k)!=0;
+ return cameraProducer(k)||k=="ps_812BDDA6_3760"||k=="ps_46382505_3676"||k=="vs_470AA601_1404"||k=="ps_FBB22BA0_912"||velocity_slots.count(k)!=0;
 }
 void PushDescriptors(command_list* cmd,shader_stage stages,pipeline_layout,uint32_t,const descriptor_table_update& update){
     if(update.type!=descriptor_type::shader_resource_view && update.type!=descriptor_type::unordered_access_view)return;
@@ -168,15 +178,30 @@ void Snapshot(command_list* cmd,bool compute){
     if(key.empty())return;
     bool targeted=known(key)||(!compute&&known(current_vs[id]));
     if(targeted)++target_draws[std::string(phase)+","+key];
-    if(!targeted&&!full_capture)return;
+    // Check actual bound resources even when the shader is not a named consumer.
+    if(!compute&&cameraProducer(key)){
+        ComPtr<ID3D11RenderTargetView> rt;ctx->OMGetRenderTargets(1,rt.GetAddressOf(),nullptr);
+        if(rt){ComPtr<ID3D11Resource> res;rt->GetResource(res.GetAddressOf());ComPtr<ID3D11Texture2D> tex;
+            if(SUCCEEDED(res.As(&tex))){D3D11_TEXTURE2D_DESC td{};tex->GetDesc(&td);
+                if(td.Format==DXGI_FORMAT_R10G10B10A2_UNORM&&td.SampleDesc.Count==1&&td.ArraySize==1&&td.MipLevels==1&&td.Width>=640&&td.Height>=360)velocity_target=tex;
+            }
+        }
+    }
+    if(!targeted&&!full_capture&&!velocity_target)return;
     if(snapshots.size()>=60000)return;
     ID3D11ShaderResourceView* srvs[128]{};
     if(compute)ctx->CSGetShaderResources(0,128,srvs);else ctx->PSGetShaderResources(0,128,srvs);
     std::string line=std::string(phase)+","+key+","+ (compute?"cs":current_vs[id])+","+(ctx->GetType()==D3D11_DEVICE_CONTEXT_IMMEDIATE?"immediate":"deferred");
+    bool related=false;
     auto append=[&](const char* label,unsigned slot,ID3D11View* v){
         if(!v)return;
         ID3D11Resource* resource=nullptr;v->GetResource(&resource);
         if(resource){
+            if(resource==static_cast<ID3D11Resource*>(velocity_target.Get())){
+                related=true;
+                std::string edge=std::string(phase)+","+key+","+current_vs[id]+","+label+std::to_string(slot)+","+std::to_string(reinterpret_cast<uintptr_t>(resource))+","+(ctx->GetType()==D3D11_DEVICE_CONTEXT_IMMEDIATE?"immediate":"deferred");
+                if(resource_edges.size()<30000&&resource_edges.insert(edge).second){std::ofstream f(output/"velocity_edges.csv",std::ios::app);f<<edge<<'\n';}
+            }
             auto it=resources.find(reinterpret_cast<uintptr_t>(resource));
             if(it!=resources.end())line+=","+std::string(label)+std::to_string(slot)+"="+std::to_string(reinterpret_cast<uintptr_t>(resource))+":"+it->second;
             resource->Release();
@@ -192,13 +217,47 @@ void Snapshot(command_list* cmd,bool compute){
         for(unsigned i=0;i<8;i++)if(rt[i]){append("rt",i,rt[i]);rt[i]->Release();}
         if(ds){append("depth",0,ds);ds->Release();}
     }
-    if(snapshots.insert(line).second){std::ofstream file(output/"draw_bindings.csv",std::ios::app);file<<line<<'\n';}
+    if((targeted||full_capture||related)&&snapshots.insert(line).second){std::ofstream file(output/"draw_bindings.csv",std::ios::app);file<<line<<'\n';}
 }
 bool Draw(command_list* cmd,uint32_t,uint32_t,uint32_t,uint32_t){Snapshot(cmd,false);return false;}
 bool DrawIndexed(command_list* cmd,uint32_t,uint32_t,uint32_t,int32_t,uint32_t){Snapshot(cmd,false);return false;}
 bool Dispatch(command_list* cmd,uint32_t,uint32_t,uint32_t){Snapshot(cmd,true);return false;}
 
 bool Indirect(command_list* cmd,indirect_command type,resource,uint64_t,uint32_t,uint32_t){Snapshot(cmd,type==indirect_command::dispatch);return false;}
+// One explicitly requested snapshot at present, after deferred lists execute.
+// No modification to the game's render targets or shader bindings.
+void Present(command_queue*,swapchain* sw,const rect*,const rect*,uint32_t,const rect*){
+    std::scoped_lock lock(mutex);
+    if(!snapshot_pending||!velocity_target||!sw||sw->get_device()->get_api()!=device_api::d3d11)return;
+    ComPtr<ID3D11Device> dev;velocity_target->GetDevice(dev.GetAddressOf());
+    if(reinterpret_cast<uintptr_t>(dev.Get())!=sw->get_device()->get_native())return;
+    snapshot_pending=false;
+    D3D11_TEXTURE2D_DESC td{};velocity_target->GetDesc(&td);
+    td.Usage=D3D11_USAGE_STAGING;td.BindFlags=0;td.CPUAccessFlags=D3D11_CPU_ACCESS_READ;td.MiscFlags=0;
+    ComPtr<ID3D11Texture2D> staging;ComPtr<ID3D11DeviceContext> ctx;dev->GetImmediateContext(ctx.GetAddressOf());
+    if(!ctx||FAILED(dev->CreateTexture2D(&td,nullptr,staging.GetAddressOf())))return;
+    ctx->CopyResource(staging.Get(),velocity_target.Get());
+    D3D11_MAPPED_SUBRESOURCE map{};
+    if(FAILED(ctx->Map(staging.Get(),0,D3D11_MAP_READ,0,&map)))return;
+    std::string name=std::string(phase)+"_"+std::to_string(++capture_serial);
+    try{
+        std::ofstream raw(output/(name+".rg10"),std::ios::binary);
+        std::ofstream ppm(output/(name+".ppm"),std::ios::binary);
+        ppm<<"P6\n"<<td.Width<<" "<<td.Height<<"\n255\n";
+        std::ofstream meta(output/(name+".txt"));meta<<td.Width<<" "<<td.Height<<" R10G10B10A2_UNORM present-time snapshot\n";
+        for(UINT y=0;y<td.Height;++y){
+            auto* row=reinterpret_cast<const uint32_t*>(static_cast<const unsigned char*>(map.pData)+size_t(y)*map.RowPitch);
+            raw.write(reinterpret_cast<const char*>(row),size_t(td.Width)*4);
+            for(UINT x=0;x<td.Width;++x){
+                float a=float(row[x]&1023u)/1023.f-.5f,b=float((row[x]>>10)&1023u)/1023.f-.5f;
+                float vx=-std::copysign(a*a,a),vy=-std::copysign(b*b,b);
+                unsigned char rgb[3]={static_cast<unsigned char>(std::clamp(.5f+vx*32.f,0.f,1.f)*255.f),static_cast<unsigned char>(std::clamp(.5f+vy*32.f,0.f,1.f)*255.f),static_cast<unsigned char>(std::clamp(std::sqrt(vx*vx+vy*vy)*32.f,0.f,1.f)*255.f)};
+                ppm.write(reinterpret_cast<const char*>(rgb),3);
+            }
+        }
+    }catch(...){}
+    ctx->Unmap(staging.Get(),0);
+}
 void Save() {
     {std::ofstream tf(output/"target_draws.csv",std::ios::app);
     for(const auto& [k,n]:target_draws)tf<<k<<','<<n<<'\n';
@@ -211,6 +270,9 @@ void Overlay(effect_runtime*) {
     std::scoped_lock lock(mutex);
     ImGui::Text("Velocity candidates: %zu | shader dumps: %zu",velocity_slots.size(),dumped.size());
     ImGui::Checkbox("Full producer/consumer capture (slower)",&full_capture);
+    ImGui::Text("Camera target: %s | Resource edges: %zu",velocity_target?"found":"waiting",resource_edges.size());
+    if(ImGui::Button("Capture velocity pixels at next present"))snapshot_pending=true;
+    ImGui::Text("Snapshots: %u%s",capture_serial,snapshot_pending?" (pending)":"");
     for(const auto& [k,n]:target_draws)ImGui::Text("%s: %llu",k.c_str(),static_cast<unsigned long long>(n));
     ImGui::Text("Active capture: %s",capture?phase:"none");
     ImGui::TextUnformatted("Choose a phase, close the overlay, then play for 10-20 seconds.");
@@ -238,7 +300,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon, HMODULE reshade_m
         const DWORD m=GetModuleFileNameW(nullptr,exe,32768);
         if(!n || n>=32768 || !m || m>=32768) throw std::runtime_error("path");
         if(_wcsicmp(fs::path(exe).filename().c_str(),L"ACS.exe")!=0 && _wcsicmp(fs::path(exe).filename().c_str(),L"ACU.exe")!=0) throw std::runtime_error("unsupported executable");
-        output=fs::path(local)/L"AnvilShaderProbe-v0.2"/fs::path(exe).stem();
+        output=fs::path(local)/L"AnvilShaderProbe-v0.3"/fs::path(exe).stem();
         fs::create_directories(output);
         if(!fs::exists(output/"phase_counts.csv")) {std::ofstream f(output/"phase_counts.csv"); f<<"phase,shader,bind_count\n";}
     } catch (...) { reshade::unregister_addon(addon,reshade_module); return false; }
@@ -253,9 +315,10 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon, HMODULE reshade_m
     reshade::register_event<Event::draw>(Draw);
     reshade::register_event<Event::draw_indexed>(DrawIndexed);
     reshade::register_event<Event::dispatch>(Dispatch);
+    reshade::register_event<Event::present>(Present);
     reshade::register_event<Event::draw_or_dispatch_indirect>(Indirect);
     reshade::register_overlay("Anvil Shader Probe",Overlay);
-    reshade::log::message(reshade::log::level::info,"[AnvilProbe] v0.2 loaded. DX11 read-only capture enabled.");
+    reshade::log::message(reshade::log::level::info,"[AnvilProbe] v0.3 loaded. DX11 read-only capture enabled.");
     return true;
 }
 extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon, HMODULE reshade_module) {
@@ -263,6 +326,7 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon, HMODULE reshade
     reshade::unregister_event<Event::draw>(Draw);
     reshade::unregister_event<Event::draw_indexed>(DrawIndexed);
     reshade::unregister_event<Event::dispatch>(Dispatch);
+    reshade::unregister_event<Event::present>(Present);
     reshade::unregister_event<Event::draw_or_dispatch_indirect>(Indirect);
     reshade::unregister_event<Event::bind_pipeline>(BindPipeline);
     reshade::unregister_event<Event::destroy_pipeline>(DestroyPipeline);
