@@ -14,7 +14,7 @@ void main(uint3 id:SV_DispatchThreadID){
  float4 center=Scene.Load(int3(p,0)),raw=Velocity.Load(int3(p,0));
  float2 motion=decode(raw.xy);
  if(Debug>.5){Output[p]=Decode>1.5?float4(raw.rgb,1):float4(saturate(.5+motion*32),saturate(length(motion)*32),1);return;}
- float2 delta=motion*float2(1,-1)*Strength;
+ float2 delta=motion*Strength;
  float len=length(delta*size),cap=max(.5,Limit*h);
  // Smooth shoulder above half the requested maximum.
  float soft= min(len,cap*.5)+cap*.5*(1-exp(-max(0,len-cap*.5)/(cap*.5)));

@@ -145,7 +145,7 @@ static void open_log(HMODULE module)
 //----------------------------------------------------------------------------
 // The TXAA marker pixel shaders, found when the game creates them.
 
-static std::unordered_set<void *> g_taa_ps, g_vector_ps;
+static std::unordered_set<void *> g_taa_ps, g_vector_ps, g_tonemap_ps;
 static uint32_t crc(const void* data,size_t n){uint32_t c=~0u;auto p=static_cast<const unsigned char*>(data);for(size_t i=0;i<n;++i){c^=p[i];for(int j=0;j<8;++j)c=(c>>1)^(0xEDB88320u&(0u-(c&1u)));}return ~c;}
 static std::shared_mutex g_taa_mutex;
 static bool is_vector_ps(void* p){std::shared_lock<std::shared_mutex> lock(g_taa_mutex);return g_vector_ps.count(p)!=0;}
@@ -176,7 +176,8 @@ static void on_init_pipeline(device *dev, pipeline_layout, uint32_t count, const
         if (subobjects[i].type != pipeline_subobject_type::pixel_shader || subobjects[i].count == 0)
             continue;
         const shader_desc *desc = static_cast<const shader_desc *>(subobjects[i].data);
-        if(desc&&desc->code&&desc->code_size==676&&crc(desc->code,desc->code_size)==0x5BB5BF0A){std::unique_lock<std::shared_mutex> lock(g_taa_mutex);g_vector_ps.insert(reinterpret_cast<void*>(pipe.handle));mb_log("Extraction shader detected");}
+        if(desc&&desc->code&&desc->code_size==7664&&crc(desc->code,desc->code_size)==0xCCAC4BDD){std::unique_lock<std::shared_mutex> lock(g_taa_mutex);g_tonemap_ps.insert(reinterpret_cast<void*>(pipe.handle));mb_log("Tone-map candidate detected");}
+        if(desc&&desc->code&&((desc->code_size==676&&crc(desc->code,desc->code_size)==0x5BB5BF0A)||(desc->code_size==2724&&(crc(desc->code,desc->code_size)==0x01FF6051||crc(desc->code,desc->code_size)==0xD263AFB1||crc(desc->code,desc->code_size)==0xC4DCA4EC)))){std::unique_lock<std::shared_mutex> lock(g_taa_mutex);g_vector_ps.insert(reinterpret_cast<void*>(pipe.handle));mb_log("Extraction shader detected");}
         if (!desc || !desc->code || desc->code_size == 0 || !contains(desc->code, desc->code_size, "TXAA_PV"))
             continue;
 
@@ -207,7 +208,7 @@ static void on_init_pipeline(device *dev, pipeline_layout, uint32_t count, const
 static void on_destroy_pipeline(device *, pipeline pipe)
 {
     std::unique_lock<std::shared_mutex> lock(g_taa_mutex);
-    g_taa_ps.erase(reinterpret_cast<void *>(pipe.handle));g_vector_ps.erase(reinterpret_cast<void *>(pipe.handle));
+    g_taa_ps.erase(reinterpret_cast<void *>(pipe.handle));g_vector_ps.erase(reinterpret_cast<void *>(pipe.handle));g_tonemap_ps.erase(reinterpret_cast<void *>(pipe.handle));
 }
 
 //----------------------------------------------------------------------------
@@ -254,6 +255,10 @@ static ComPtr<ID3D11ShaderResourceView> vector_srv;
 static ID3D11DeviceContext* vector_ctx=nullptr;
 static unsigned vector_count=0,vector_frame=~0u;
 static int decode_mode=0;
+static bool independent=true;
+static thread_local bool inside_native=false;
+static unsigned tone_draws=0, tone_skips=0;
+static ComPtr<ID3D11ShaderResourceView> tone_srv;
 static int rejection=60,near_protection=65;
 static bool reverse_depth=false;
 static ID3D11DeviceContext *g_pending_ctx = nullptr; // the context the TXAA draw was on
@@ -294,7 +299,7 @@ static DXGI_FORMAT typed_format(DXGI_FORMAT f)
 static void release_resources()
 {
     g_pending = false;
-    vector_copy.Reset();vector_pending.Reset();vector_srv.Reset();vector_ctx=nullptr;vector_frame=~0u;
+    tone_srv.Reset();vector_copy.Reset();vector_pending.Reset();vector_srv.Reset();vector_ctx=nullptr;vector_frame=~0u;
     g_pending_ctx = nullptr;
     g_target.Reset();
     g_depth.Reset();
@@ -365,7 +370,7 @@ static bool ensure_resources(ID3D11Device *dev, const D3D11_TEXTURE2D_DESC &desc
         g_view_format == view_format)
         return true;
 
-    g_src_srv.Reset();
+    tone_srv.Reset();g_src_srv.Reset();
     g_dst_uav.Reset();
     g_src.Reset();
     g_dst.Reset();
@@ -394,7 +399,7 @@ static bool ensure_resources(ID3D11Device *dev, const D3D11_TEXTURE2D_DESC &desc
     td.MiscFlags = 0;
     td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
     D3D11_TEXTURE2D_DESC ud = td;
-    ud.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+    ud.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
 
     D3D11_SHADER_RESOURCE_VIEW_DESC srv = {};
     srv.Format = view_format;
@@ -439,6 +444,7 @@ static void capture_vector(ID3D11DeviceContext* ctx){
  D3D11_TEXTURE2D_DESC td{};tex->GetDesc(&td);
  if(td.Format!=DXGI_FORMAT_R10G10B10A2_UNORM||td.SampleDesc.Count!=1||td.ArraySize!=1||td.MipLevels!=1||td.Width<640||td.Height<360)return;
  vector_pending=tex;vector_ctx=ctx;
+ ComPtr<ID3D11ShaderResourceView> depth;ctx->PSGetShaderResources(0,1,depth.GetAddressOf());g_depth=depth;
 }
 static void finish_vector(ID3D11DeviceContext* ctx){
  if(vector_ctx!=ctx||!vector_pending)return;
@@ -588,7 +594,7 @@ static void capture(ID3D11DeviceContext *ctx)
 //----------------------------------------------------------------------------
 // The blur
 
-static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FORMAT view_format)
+static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FORMAT view_format, bool substitute=false)
 {
     if (!tex || !vector_srv || vector_frame!=g_frame)
         return;
@@ -683,8 +689,7 @@ static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FO
     if (old_smp)
         old_smp->Release();
 
-    ctx->CopyResource(tex, g_dst.Get());
-    g_last_blurred = tex;
+    if(!substitute){ctx->CopyResource(tex, g_dst.Get());g_last_blurred = tex;}
 
     if (++g_stats.blurs == 1)
         mb_log("first blur ran (shutter %d%%, limit %d%%, stencil %s)", int(std::lround(strength * 100.0f)),
@@ -705,7 +710,7 @@ static bool d3d11_context(command_list *cmd, ID3D11DeviceContext **out)
 static void process(command_list *cmd)
 {
     ID3D11DeviceContext *ctx = nullptr;
-    if (!g_settings.enabled || !d3d11_context(cmd, &ctx))
+    if (inside_native || !g_settings.enabled || !d3d11_context(cmd, &ctx))
         return;
 
     std::lock_guard<std::mutex> lock(g_state_mutex);
@@ -728,7 +733,7 @@ static void process(command_list *cmd)
     ComPtr<ID3D11PixelShader> ps;
     ctx->PSGetShader(ps.GetAddressOf(), nullptr, nullptr);
     if(ps&&is_vector_ps(ps.Get()))capture_vector(ctx);
-    if (ps && is_taa_ps(ps.Get()))
+    if (!independent && ps && is_taa_ps(ps.Get()))
         capture(ctx);
 }
 
@@ -749,16 +754,44 @@ static void on_close_command_list(command_list *cmd)
     }
 }
 
-static bool on_draw(command_list *cmd, uint32_t, uint32_t, uint32_t, uint32_t)
-{
-    process(cmd);
-    return false;
+template<class F> static bool tone_draw(command_list* cmd,F issue){
+ if(inside_native)return false;
+ process(cmd);
+ if(!independent||!g_settings.enabled)return false;
+ ID3D11DeviceContext* ctx=nullptr;if(!d3d11_context(cmd,&ctx)||ctx->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE)return false;
+ ComPtr<ID3D11PixelShader> ps;ctx->PSGetShader(ps.GetAddressOf(),nullptr,nullptr);
+ {std::shared_lock<std::shared_mutex> l(g_taa_mutex);if(!ps||!g_tonemap_ps.count(ps.Get()))return false;}
+ std::lock_guard<std::mutex> lock(g_state_mutex);
+ if(!vector_srv||vector_frame!=g_frame){++tone_skips;return false;}
+ ComPtr<ID3D11ShaderResourceView> original;ctx->PSGetShaderResources(0,1,original.GetAddressOf());
+ if(!original)return false;
+ D3D11_SHADER_RESOURCE_VIEW_DESC sv{};original->GetDesc(&sv);
+ ComPtr<ID3D11Resource> res;original->GetResource(res.GetAddressOf());ComPtr<ID3D11Texture2D> tex;
+ if(!res||FAILED(res.As(&tex)))return false;
+ D3D11_TEXTURE2D_DESC td{},vd{};tex->GetDesc(&td);vector_copy->GetDesc(&vd);
+ if(sv.ViewDimension!=D3D11_SRV_DIMENSION_TEXTURE2D||sv.Texture2D.MostDetailedMip!=0||td.Format!=DXGI_FORMAT_R16G16B16A16_FLOAT||td.SampleDesc.Count!=1||td.Width!=vd.Width||td.Height!=vd.Height){++tone_skips;return false;}
+ // Require idle compute stage, avoid clobbering unrelated UAVs or class instances.
+ ComPtr<ID3D11ComputeShader> busy;ctx->CSGetShader(busy.GetAddressOf(),nullptr,nullptr);
+ ComPtr<ID3D11UnorderedAccessView> u;ctx->CSGetUnorderedAccessViews(0,1,u.GetAddressOf());
+ if(busy||u){++tone_skips;return false;}
+ unsigned before=g_stats.blurs;inside_native=true;
+ blur_texture(ctx,tex.Get(),sv.Format,true);
+ if(g_stats.blurs==before){inside_native=false;++tone_skips;return false;}
+ ComPtr<ID3D11Device> dev;ctx->GetDevice(dev.GetAddressOf());
+ if(!tone_srv&&FAILED(dev->CreateShaderResourceView(g_dst.Get(),nullptr,tone_srv.GetAddressOf()))){inside_native=false;++tone_skips;return false;}
+ ID3D11ShaderResourceView* replacement=tone_srv.Get();ctx->PSSetShaderResources(0,1,&replacement);
+ issue(ctx);
+ ID3D11ShaderResourceView* restore=original.Get();ctx->PSSetShaderResources(0,1,&restore);
+ inside_native=false;
+ if(++tone_draws==1)mb_log("First independent tone-map input substitution");
+ return true;
 }
-
-static bool on_draw_indexed(command_list *cmd, uint32_t, uint32_t, uint32_t, int32_t, uint32_t)
-{
-    process(cmd);
-    return false;
+static bool on_draw(command_list *cmd,uint32_t v,uint32_t n,uint32_t f,uint32_t i){
+ if(v==0xffffffffu){process(cmd);return false;}
+ return tone_draw(cmd,[&](ID3D11DeviceContext* ctx){ctx->DrawInstanced(v,n,f,i);});
+}
+static bool on_draw_indexed(command_list *cmd,uint32_t v,uint32_t n,uint32_t f,int32_t b,uint32_t i){
+ return tone_draw(cmd,[&](ID3D11DeviceContext* ctx){ctx->DrawIndexedInstanced(v,n,f,b,i);});
 }
 
 static bool on_draw_indirect(command_list *cmd, indirect_command, resource, uint64_t, uint32_t, uint32_t)
@@ -855,6 +888,8 @@ static void draw_window(effect_runtime *)
         ImGui::SetTooltip("The longest streak a fast camera turn can make, as a share of the screen height. "
                           "Higher settings smear more.");
 
+    ImGui::Checkbox("Independent tone-map path",&independent);
+    ImGui::Text("Tone-map substitutions: %u | skips: %u",tone_draws,tone_skips);
     ImGui::Combo("Velocity decoding (experimental)",&decode_mode,"Signed square\0Linear RG\0Raw channels\0");
     ImGui::SliderInt("Motion rejection",&rejection,0,100,"%d%%");
     ImGui::SliderInt("Near-surface protection",&near_protection,0,100,"%d%%");
@@ -883,7 +918,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE module, HMODULE reshade_
     if(_wcsicmp(name,L"ACS.exe")!=0)return false;
     if(!reshade::register_addon(module,reshade_module))return false;
     open_log(module);
-    mb_log("ACS Vector Motion Blur v0.2 explicit initialization");
+    mb_log("ACS Vector Motion Blur v0.3 explicit initialization");
     reshade::register_event<reshade::addon_event::init_device>(on_init_device);
     mb_log("registered init_device");
     reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
