@@ -1,9 +1,10 @@
 Texture2D<float4> Scene:register(t0);
 Texture2D<float4> Velocity:register(t1);
 Texture2D<float> Depth:register(t2);
+Texture2D<float4> Flow:register(t4);
 RWTexture2D<float4> Output:register(u0);
 SamplerState LinearClamp:register(s0);
-cbuffer Params:register(b0){float Strength,Limit,Samples,Frame;float Debug,Decode,Unused0,Unused1;float Rejection,NearProtection,HasDepth,ReverseDepth;};
+cbuffer Params:register(b0){float Strength,Limit,Samples,Frame;float Debug,Decode,Unused0,Unused1;float Rejection,NearProtection,HasDepth,ReverseDepth;float FlowStrength,SearchRadius,FlowDebug,PredictionSign;};
 float2 decode(float2 raw){float2 v=raw-.5;return Decode<.5?-sign(v)*v*v:v;}
 float depthAt(int2 p){float d=Depth.Load(int3(p,0));return ReverseDepth>.5?1-d:d;}
 [numthreads(8,8,1)]
@@ -14,7 +15,11 @@ void main(uint3 id:SV_DispatchThreadID){
  float4 center=Scene.Load(int3(p,0)),raw=Velocity.Load(int3(p,0));
  float2 motion=decode(raw.xy);
  if(Debug>.5){Output[p]=Decode>1.5?float4(raw.rgb,1):float4(saturate(.5+motion*32),saturate(length(motion)*32),1);return;}
- float2 delta=motion*Strength;
+ float4 flow=0;
+ if(FlowStrength>0)flow=Flow.SampleLevel(LinearClamp,uv,0);
+ if(FlowDebug>.5){Output[p]=float4(saturate(.5+flow.xy*32),saturate(flow.z),1);return;}
+ float2 corrected=lerp(motion,flow.xy,FlowStrength*saturate(flow.z));
+ float2 delta=corrected*Strength;
  float len=length(delta*size),cap=max(.5,Limit*h);
  // Smooth shoulder above half the requested maximum.
  float soft= min(len,cap*.5)+cap*.5*(1-exp(-max(0,len-cap*.5)/(cap*.5)));

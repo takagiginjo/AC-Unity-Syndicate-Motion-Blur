@@ -33,6 +33,7 @@
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 
+#include <flow.h>
 #include <motionblur.h> // generated from shaders/motionblur.hlsl: motionblur_cs
 
 #include <algorithm>
@@ -259,7 +260,17 @@ static bool independent=true;
 static thread_local bool inside_native=false;
 static unsigned tone_draws=0, tone_skips=0;
 static ComPtr<ID3D11ShaderResourceView> tone_srv;
-static int rejection=60,near_protection=65;
+static int rejection=60,near_protection=0;
+static bool flow_enabled=true,flow_debug=false;
+static int flow_strength=85,flow_radius=16;
+static bool flow_sign=false;
+static ComPtr<ID3D11ComputeShader> flow_cs;
+static ComPtr<ID3D11Texture2D> flow_history,flow_field;
+static ComPtr<ID3D11ShaderResourceView> flow_history_srv,flow_srv;
+static ComPtr<ID3D11UnorderedAccessView> flow_uav;
+static unsigned flow_frame=~0u,flow_runs=0,flow_resets=0;
+static bool flow_ready=false;
+static void reset_flow(){flow_history_srv.Reset();flow_srv.Reset();flow_uav.Reset();flow_history.Reset();flow_field.Reset();flow_frame=~0u;flow_ready=false;}
 static bool reverse_depth=false;
 static ID3D11DeviceContext *g_pending_ctx = nullptr; // the context the TXAA draw was on
 
@@ -299,6 +310,7 @@ static DXGI_FORMAT typed_format(DXGI_FORMAT f)
 static void release_resources()
 {
     g_pending = false;
+    reset_flow();flow_cs.Reset();
     tone_srv.Reset();vector_copy.Reset();vector_pending.Reset();vector_srv.Reset();vector_ctx=nullptr;vector_frame=~0u;
     g_pending_ctx = nullptr;
     g_target.Reset();
@@ -349,7 +361,7 @@ static bool ensure_resources(ID3D11Device *dev, const D3D11_TEXTURE2D_DESC &desc
             return false;
         }
         D3D11_BUFFER_DESC bd = {};
-        bd.ByteWidth = 48;
+        bd.ByteWidth = 64;
         bd.Usage = D3D11_USAGE_DYNAMIC;
         bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
         bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -370,7 +382,7 @@ static bool ensure_resources(ID3D11Device *dev, const D3D11_TEXTURE2D_DESC &desc
         g_view_format == view_format)
         return true;
 
-    tone_srv.Reset();g_src_srv.Reset();
+    reset_flow();tone_srv.Reset();g_src_srv.Reset();
     g_dst_uav.Reset();
     g_src.Reset();
     g_dst.Reset();
@@ -594,6 +606,16 @@ static void capture(ID3D11DeviceContext *ctx)
 //----------------------------------------------------------------------------
 // The blur
 
+static bool ensure_flow(ID3D11Device* dev,const D3D11_TEXTURE2D_DESC& desc){
+ if(!flow_cs&&FAILED(dev->CreateComputeShader(flow_cs_code,sizeof(flow_cs_code),nullptr,flow_cs.GetAddressOf())))return false;
+ if(flow_history&&flow_field&&flow_history_srv&&flow_srv&&flow_uav)return true;
+ reset_flow();
+ D3D11_TEXTURE2D_DESC td=desc;td.Usage=D3D11_USAGE_DEFAULT;td.BindFlags=D3D11_BIND_SHADER_RESOURCE;td.CPUAccessFlags=td.MiscFlags=0;
+ D3D11_TEXTURE2D_DESC fd=td;fd.Width=(td.Width+7)/8;fd.Height=(td.Height+7)/8;fd.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;fd.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_UNORDERED_ACCESS;
+ if(FAILED(dev->CreateTexture2D(&td,nullptr,flow_history.GetAddressOf()))||FAILED(dev->CreateShaderResourceView(flow_history.Get(),nullptr,flow_history_srv.GetAddressOf()))||FAILED(dev->CreateTexture2D(&fd,nullptr,flow_field.GetAddressOf()))||FAILED(dev->CreateShaderResourceView(flow_field.Get(),nullptr,flow_srv.GetAddressOf()))||FAILED(dev->CreateUnorderedAccessView(flow_field.Get(),nullptr,flow_uav.GetAddressOf()))){reset_flow();return false;}
+ return true;
+}
+
 static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FORMAT view_format, bool substitute=false)
 {
     if (!tex || !vector_srv || vector_frame!=g_frame)
@@ -624,7 +646,9 @@ static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FO
     bool depth_ok=false;
     if(g_depth){D3D11_SHADER_RESOURCE_VIEW_DESC sv{};g_depth->GetDesc(&sv);ComPtr<ID3D11Resource> dr;g_depth->GetResource(dr.GetAddressOf());ComPtr<ID3D11Texture2D> dt;if(dr&&SUCCEEDED(dr.As(&dt))){D3D11_TEXTURE2D_DESC dd{};dt->GetDesc(&dd);depth_ok=sv.ViewDimension==D3D11_SRV_DIMENSION_TEXTURE2D&&sv.Format==DXGI_FORMAT_R32_FLOAT&&dd.Width==desc.Width&&dd.Height==desc.Height&&dd.SampleDesc.Count==1;}}
     // Constants first, so that nothing is saved before a failure could leave.
-    const float constants[12] = {strength,
+    const bool use_flow=substitute&&flow_enabled&&decode_mode==0&&ensure_flow(dev.Get(),desc);
+    const bool flow_valid=use_flow&&flow_frame!=~0u&&flow_frame+1==g_frame;
+    const float constants[16] = {strength,
                                 g_settings.limit.load(),
                                 float(SAMPLES),
                                 float(g_frame % 64),
@@ -635,7 +659,11 @@ static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FO
                                 rejection*.01f,
                                 near_protection*.01f,
                                 depth_ok?1.f:0.f,
-                                reverse_depth?1.f:0.f};
+                                reverse_depth?1.f:0.f,
+                                flow_valid?flow_strength*.01f:0.f,
+                                float(flow_radius),
+                                flow_debug?1.f:0.f,
+                                flow_sign? -1.f:1.f};
     D3D11_MAPPED_SUBRESOURCE mapped = {};
     if (FAILED(ctx->Map(g_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
     {
@@ -650,8 +678,8 @@ static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FO
     // back untouched.
     ComPtr<ID3D11ComputeShader> old_cs;
     ctx->CSGetShader(old_cs.GetAddressOf(), nullptr, nullptr);
-    ID3D11ShaderResourceView *old_srv[4] = {};
-    ctx->CSGetShaderResources(0, 4, old_srv);
+    ID3D11ShaderResourceView *old_srv[5] = {};
+    ctx->CSGetShaderResources(0, 5, old_srv);
     ID3D11UnorderedAccessView *old_uav = nullptr;
     ctx->CSGetUnorderedAccessViews(0, 1, &old_uav);
     ID3D11Buffer *old_cb[2] = {};
@@ -661,20 +689,28 @@ static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FO
 
     ctx->CopyResource(g_src.Get(), tex);
 
-    ID3D11ShaderResourceView *srvs[4] = {g_src_srv.Get(), vector_srv.Get(), depth_ok?g_depth.Get():nullptr, nullptr};
+    if(flow_valid){
+        ID3D11ShaderResourceView* inputs[5]={g_src_srv.Get(),vector_srv.Get(),nullptr,flow_history_srv.Get(),nullptr};
+        ID3D11UnorderedAccessView* dst=flow_uav.Get();ID3D11Buffer* cb=g_cb.Get();ID3D11SamplerState* samp=g_sampler.Get();
+        const UINT preserve=0xffffffffu;
+        ctx->CSSetShader(flow_cs.Get(),nullptr,0);ctx->CSSetShaderResources(0,5,inputs);ctx->CSSetUnorderedAccessViews(0,1,&dst,&preserve);ctx->CSSetConstantBuffers(0,1,&cb);ctx->CSSetSamplers(0,1,&samp);
+        ctx->Dispatch(((desc.Width+7)/8+7)/8,((desc.Height+7)/8+7)/8,1);
+        ID3D11UnorderedAccessView* nil=nullptr;ctx->CSSetUnorderedAccessViews(0,1,&nil,&preserve);++flow_runs;
+    }else if(use_flow)++flow_resets;
+    ID3D11ShaderResourceView *srvs[5] = {g_src_srv.Get(), vector_srv.Get(), depth_ok?g_depth.Get():nullptr, nullptr,flow_valid?flow_srv.Get():nullptr};
     ID3D11UnorderedAccessView *uav = g_dst_uav.Get();
     ID3D11Buffer *cbs[2] = {g_cb.Get(), g_cbcopy.Get()};
     ID3D11SamplerState *smp = g_sampler.Get();
     const UINT keep = 0xFFFFFFFF;
     ctx->CSSetShader(g_cs.Get(), nullptr, 0);
-    ctx->CSSetShaderResources(0, 4, srvs);
+    ctx->CSSetShaderResources(0, 5, srvs);
     ctx->CSSetUnorderedAccessViews(0, 1, &uav, &keep);
     ctx->CSSetConstantBuffers(0, 2, cbs);
     ctx->CSSetSamplers(0, 1, &smp);
     ctx->Dispatch((desc.Width + 7) / 8, (desc.Height + 7) / 8, 1);
 
     ctx->CSSetShader(old_cs.Get(), nullptr, 0);
-    ctx->CSSetShaderResources(0, 4, old_srv);
+    ctx->CSSetShaderResources(0, 5, old_srv);
     ctx->CSSetUnorderedAccessViews(0, 1, &old_uav, &keep);
     ctx->CSSetConstantBuffers(0, 2, old_cb);
     ctx->CSSetSamplers(0, 1, &old_smp);
@@ -689,6 +725,7 @@ static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FO
     if (old_smp)
         old_smp->Release();
 
+    if(use_flow){ctx->CopyResource(flow_history.Get(),g_src.Get());flow_frame=g_frame;}else flow_frame=~0u;
     if(!substitute){ctx->CopyResource(tex, g_dst.Get());g_last_blurred = tex;}
 
     if (++g_stats.blurs == 1)
@@ -763,6 +800,7 @@ template<class F> static bool tone_draw(command_list* cmd,F issue){
  {std::shared_lock<std::shared_mutex> l(g_taa_mutex);if(!ps||!g_tonemap_ps.count(ps.Get()))return false;}
  std::lock_guard<std::mutex> lock(g_state_mutex);
  if(!vector_srv||vector_frame!=g_frame){++tone_skips;return false;}
+ if(flow_enabled&&flow_frame==g_frame)return false;
  ComPtr<ID3D11ShaderResourceView> original;ctx->PSGetShaderResources(0,1,original.GetAddressOf());
  if(!original)return false;
  D3D11_SHADER_RESOURCE_VIEW_DESC sv{};original->GetDesc(&sv);
@@ -840,6 +878,7 @@ static void on_present(effect_runtime *)
     vector_pending.Reset();vector_ctx=nullptr;
     g_pending = false; // nothing carries over from one frame to the next
     g_pending_ctx = nullptr;
+    if(g_frame==300||g_frame==1800||g_frame%7200==0)mb_log("Flow passes %u, history seeds %u, tone substitutions %u, skips %u",flow_runs,flow_resets,tone_draws,tone_skips);
     if (g_frame == 300 || g_frame == 1800 || g_frame % 7200 == 0)
         mb_log("frame %u: %u TXAA shaders known, draws seen: %u immediate, %u deferred; TXAA draws %u, blurs %u; "
                "constant buffer %s; TXAA draw skipped: no render target %u, no depth %u, not a 2D texture %u",
@@ -891,6 +930,12 @@ static void draw_window(effect_runtime *)
     ImGui::Checkbox("Independent tone-map path",&independent);
     ImGui::Text("Tone-map substitutions: %u | skips: %u",tone_draws,tone_skips);
     ImGui::Combo("Velocity decoding (experimental)",&decode_mode,"Signed square\0Linear RG\0Raw channels\0");
+    ImGui::Checkbox("Optical flow correction (experimental)",&flow_enabled);
+    ImGui::SliderInt("Flow correction strength",&flow_strength,0,100,"%d%%");
+    ImGui::SliderInt("Flow search radius",&flow_radius,4,32,"%d px");
+    ImGui::Checkbox("Reverse camera prediction",&flow_sign); // bool-compatible below
+    ImGui::Checkbox("Flow confidence debug",&flow_debug);
+    ImGui::Text("Flow passes: %u | history seeds: %u",flow_runs,flow_resets);
     ImGui::SliderInt("Motion rejection",&rejection,0,100,"%d%%");
     ImGui::SliderInt("Near-surface protection",&near_protection,0,100,"%d%%");
     ImGui::Checkbox("Reverse depth (if needed)",&reverse_depth);
@@ -918,7 +963,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE module, HMODULE reshade_
     if(_wcsicmp(name,L"ACS.exe")!=0)return false;
     if(!reshade::register_addon(module,reshade_module))return false;
     open_log(module);
-    mb_log("ACS Vector Motion Blur v0.3 explicit initialization");
+    mb_log("ACS Vector Motion Blur v0.4 explicit initialization");
     reshade::register_event<reshade::addon_event::init_device>(on_init_device);
     mb_log("registered init_device");
     reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
