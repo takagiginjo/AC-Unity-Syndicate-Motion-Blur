@@ -2,6 +2,7 @@ name: Build
 
 on:
   push:
+    branches-ignore: [unity-enhanced-exp]
   pull_request:
   workflow_dispatch:
 
