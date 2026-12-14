@@ -1,0 +1,46 @@
+name: Unity Enhanced experimental
+on:
+  push:
+    branches: [unity-enhanced-exp]
+    paths: ['unity-enhanced/**', '.github/workflows/unity-enhanced.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: TheWeaklessOne/ac-unity-dlss
+          ref: b4faaf6d7d5f78c4d52a65a8a75d109de862d6c6
+          path: upstream
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare upstream source and API
+        shell: pwsh
+        run: |
+          python unity-enhanced/patch.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & upstream/tools/Get-ReShadeHeaders.ps1 -Destination upstream/build/reshade-include
+          $base = 'https://raw.githubusercontent.com/ocornut/imgui/v1.92.5/'
+          foreach ($file in @('imgui.h','imconfig.h')) {
+            Invoke-WebRequest ($base + $file) -OutFile "upstream/build/reshade-include/$file"
+          }
+      - name: Build hook
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          if not exist dist mkdir dist
+          cl /nologo /std:c++20 /EHsc /O2 /MD /LD /Iupstream\build\reshade-include upstream\src\acu_hook.cpp /Fe:dist\acu-hook.addon64 /link /DLL user32.lib d3d11.lib d3dcompiler.lib || exit /b 1
+          copy /Y upstream\LICENSE dist\LICENSE-upstream.txt
+          copy /Y unity-enhanced\README.md dist\README.md
+          del /Q dist\*.exp dist\*.lib 2>nul
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ACUnity-Enhanced-v0.1.0-exp
+          path: dist/
+          if-no-files-found: error
