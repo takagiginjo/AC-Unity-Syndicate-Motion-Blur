@@ -447,8 +447,8 @@ static void capture_vector(ID3D11DeviceContext* ctx){
  if(!rt){if(++producer_rejects<=8)mb_log("Producer: no RTV");return;}ComPtr<ID3D11Resource> res;rt->GetResource(res.GetAddressOf());ComPtr<ID3D11Texture2D> tex;if(!res||FAILED(res.As(&tex))){if(++producer_rejects<=8)mb_log("Producer: RTV not Texture2D");return;}
  D3D11_TEXTURE2D_DESC td{};tex->GetDesc(&td);D3D11_RENDER_TARGET_VIEW_DESC rd{};rt->GetDesc(&rd);
  if(producer_hits<=12)mb_log("Producer RTV %ux%u resource %u view %u samples %u mips %u array %u dim %u",td.Width,td.Height,unsigned(td.Format),unsigned(rd.Format),td.SampleDesc.Count,td.MipLevels,td.ArraySize,unsigned(rd.ViewDimension));
- if(td.SampleDesc.Count!=1||td.ArraySize!=1||td.MipLevels!=1||td.Width<640||td.Height<360||rd.ViewDimension!=D3D11_RTV_DIMENSION_TEXTURE2D){++producer_rejects;return;}
- if(rd.Format!=DXGI_FORMAT_R10G10B10A2_UNORM&&rd.Format!=DXGI_FORMAT_R8G8B8A8_UNORM&&rd.Format!=DXGI_FORMAT_R16G16B16A16_FLOAT&&rd.Format!=DXGI_FORMAT_R16G16_FLOAT){++producer_rejects;return;}
+ if(td.SampleDesc.Count!=1||td.ArraySize!=1||td.MipLevels!=1||td.Width<640||td.Height<360||!(rd.ViewDimension==D3D11_RTV_DIMENSION_TEXTURE2D&&rd.Texture2D.MipSlice==0)&&!(rd.ViewDimension==D3D11_RTV_DIMENSION_TEXTURE2DARRAY&&rd.Texture2DArray.MipSlice==0&&rd.Texture2DArray.FirstArraySlice==0&&rd.Texture2DArray.ArraySize==1)){++producer_rejects;return;}
+ if(rd.Format!=DXGI_FORMAT_R10G10B10A2_UNORM){++producer_rejects;return;}
  ComPtr<ID3D11Device> dev;ctx->GetDevice(dev.GetAddressOf());note_device(dev.Get());
  if(vector_copy.Get()!=tex.Get()||!vector_srv){
   D3D11_SHADER_RESOURCE_VIEW_DESC sv{};sv.Format=rd.Format;sv.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2D;sv.Texture2D.MipLevels=1;
@@ -458,6 +458,7 @@ static void capture_vector(ID3D11DeviceContext* ctx){
   vector_copy=tex;vector_srv=v;
  }
  ctx->PSGetShaderResources(0,1,g_depth.ReleaseAndGetAddressOf());
+ if(g_depth){D3D11_SHADER_RESOURCE_VIEW_DESC d{};g_depth->GetDesc(&d);if(d.ViewDimension==D3D11_SRV_DIMENSION_TEXTURE2DARRAY&&d.Texture2DArray.FirstArraySlice==0&&d.Texture2DArray.ArraySize==1&&d.Texture2DArray.MostDetailedMip==0){ComPtr<ID3D11Resource> dr;g_depth->GetResource(dr.GetAddressOf());ComPtr<ID3D11Texture2D> dt;if(dr&&SUCCEEDED(dr.As(&dt))){D3D11_TEXTURE2D_DESC dd{};dt->GetDesc(&dd);if(dd.ArraySize==1&&dd.SampleDesc.Count==1){D3D11_SHADER_RESOURCE_VIEW_DESC ds{};ds.Format=d.Format;ds.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2D;ds.Texture2D.MipLevels=1;ComPtr<ID3D11ShaderResourceView> converted;if(SUCCEEDED(dev->CreateShaderResourceView(dt.Get(),&ds,converted.GetAddressOf())))g_depth=converted;}}}}
  vector_frame=g_frame;
  if(++vector_count==1)mb_log("First native camera target referenced %ux%u (deferred execution ordering not guaranteed)",td.Width,td.Height);
 }
@@ -618,7 +619,7 @@ static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FO
     // A change of device can drop everything.
     if (!vector_srv || vector_frame!=g_frame)
         return;
-    D3D11_TEXTURE2D_DESC vd{};vector_copy->GetDesc(&vd);if(vd.Width!=desc.Width||vd.Height!=desc.Height)return;
+    D3D11_TEXTURE2D_DESC vd{};vector_copy->GetDesc(&vd);if(uint64_t(vd.Width)*desc.Height!=uint64_t(vd.Height)*desc.Width)return;
     // Telling the player from the others needs last frame's picture; without
     // it characters stay sharp.
     int char_mode = g_settings.char_mode;
@@ -627,7 +628,7 @@ static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FO
     const bool history_needed = char_mode == 1 || char_mode == 2;
 
     bool depth_ok=false;
-    if(g_depth){D3D11_SHADER_RESOURCE_VIEW_DESC sv{};g_depth->GetDesc(&sv);ComPtr<ID3D11Resource> dr;g_depth->GetResource(dr.GetAddressOf());ComPtr<ID3D11Texture2D> dt;if(dr&&SUCCEEDED(dr.As(&dt))){D3D11_TEXTURE2D_DESC dd{};dt->GetDesc(&dd);depth_ok=sv.ViewDimension==D3D11_SRV_DIMENSION_TEXTURE2D&&(sv.Format==DXGI_FORMAT_R32_FLOAT||sv.Format==DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS||sv.Format==DXGI_FORMAT_R24_UNORM_X8_TYPELESS||sv.Format==DXGI_FORMAT_R16_UNORM)&&dd.Width==desc.Width&&dd.Height==desc.Height&&dd.SampleDesc.Count==1;}}
+    if(g_depth){D3D11_SHADER_RESOURCE_VIEW_DESC sv{};g_depth->GetDesc(&sv);ComPtr<ID3D11Resource> dr;g_depth->GetResource(dr.GetAddressOf());ComPtr<ID3D11Texture2D> dt;if(dr&&SUCCEEDED(dr.As(&dt))){D3D11_TEXTURE2D_DESC dd{};dt->GetDesc(&dd);depth_ok=sv.ViewDimension==D3D11_SRV_DIMENSION_TEXTURE2D&&(sv.Format==DXGI_FORMAT_R32_FLOAT||sv.Format==DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS||sv.Format==DXGI_FORMAT_R24_UNORM_X8_TYPELESS||sv.Format==DXGI_FORMAT_R16_UNORM)&&dd.Width==vd.Width&&dd.Height==vd.Height&&dd.SampleDesc.Count==1;}}
     if(!depth_ok && !debug){if(g_stats.blurs==0&&g_frame%120==0)mb_log("Waiting for matching single-sample depth");return;}
     // Constants first, so that nothing is saved before a failure could leave.
     const float constants[12] = {strength,
@@ -783,7 +784,7 @@ template<class F> static bool tone_draw(command_list* cmd,F issue){
  ComPtr<ID3D11Resource> res;original->GetResource(res.GetAddressOf());ComPtr<ID3D11Texture2D> tex;
  if(!res||FAILED(res.As(&tex)))return false;
  D3D11_TEXTURE2D_DESC td{},vd{};tex->GetDesc(&td);vector_copy->GetDesc(&vd);
- if(sv.ViewDimension!=D3D11_SRV_DIMENSION_TEXTURE2D||sv.Texture2D.MostDetailedMip!=0||sv.Format!=DXGI_FORMAT_R16G16B16A16_FLOAT||td.SampleDesc.Count!=1||td.Width!=vd.Width||td.Height!=vd.Height){if(++tone_skips==1||tone_skips%300==0)mb_log("Tone-map source %ux%u fmt %u; vectors %ux%u",td.Width,td.Height,unsigned(sv.Format),vd.Width,vd.Height);return false;}
+ if((!(sv.ViewDimension==D3D11_SRV_DIMENSION_TEXTURE2D&&sv.Texture2D.MostDetailedMip==0)&&!(sv.ViewDimension==D3D11_SRV_DIMENSION_TEXTURE2DARRAY&&sv.Texture2DArray.MostDetailedMip==0&&sv.Texture2DArray.FirstArraySlice==0&&sv.Texture2DArray.ArraySize==1))||sv.Format!=DXGI_FORMAT_R16G16B16A16_FLOAT||td.SampleDesc.Count!=1||td.ArraySize!=1||td.MipLevels!=1||uint64_t(td.Width)*vd.Height!=uint64_t(td.Height)*vd.Width){if(++tone_skips==1||tone_skips%300==0)mb_log("Tone-map source %ux%u fmt %u view dim %u mips %u array %u; vectors %ux%u",td.Width,td.Height,unsigned(sv.Format),unsigned(sv.ViewDimension),td.MipLevels,td.ArraySize,vd.Width,vd.Height);return false;}
  // Require idle compute stage, avoid clobbering unrelated UAVs or class instances.
  ComPtr<ID3D11ComputeShader> busy;ctx->CSGetShader(busy.GetAddressOf(),nullptr,nullptr);
  ComPtr<ID3D11UnorderedAccessView> u;ctx->CSGetUnorderedAccessViews(0,1,u.GetAddressOf());
@@ -792,7 +793,9 @@ template<class F> static bool tone_draw(command_list* cmd,F issue){
  blur_texture(ctx,tex.Get(),sv.Format,true);
  if(g_stats.blurs==before){inside_native=false;++tone_skips;return false;}
  ComPtr<ID3D11Device> dev;ctx->GetDevice(dev.GetAddressOf());
- if(!tone_srv&&FAILED(dev->CreateShaderResourceView(g_dst.Get(),nullptr,tone_srv.GetAddressOf()))){inside_native=false;++tone_skips;return false;}
+ D3D11_SHADER_RESOURCE_VIEW_DESC replacement_desc{};replacement_desc.Format=sv.Format;replacement_desc.ViewDimension=sv.ViewDimension;if(sv.ViewDimension==D3D11_SRV_DIMENSION_TEXTURE2DARRAY){replacement_desc.Texture2DArray.MipLevels=1;replacement_desc.Texture2DArray.ArraySize=1;}else replacement_desc.Texture2D.MipLevels=1;
+ if(tone_srv){D3D11_SHADER_RESOURCE_VIEW_DESC old{};tone_srv->GetDesc(&old);if(old.ViewDimension!=sv.ViewDimension)tone_srv.Reset();}
+ if(!tone_srv&&FAILED(dev->CreateShaderResourceView(g_dst.Get(),&replacement_desc,tone_srv.GetAddressOf()))){inside_native=false;++tone_skips;return false;}
  ID3D11ShaderResourceView* replacement=tone_srv.Get();ctx->PSSetShaderResources(0,1,&replacement);
  issue(ctx);
  ID3D11ShaderResourceView* restore=original.Get();ctx->PSSetShaderResources(0,1,&restore);
@@ -912,7 +915,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE module, HMODULE reshade_
     if(_wcsicmp(name,L"ACS.exe")!=0)return false;
     if(!reshade::register_addon(module,reshade_module))return false;
     open_log(module);
-    mb_log("Syndicate Enhanced v0.1.1 camera-vector companion");
+    mb_log("Syndicate Enhanced v0.1.2 camera-vector companion");
     reshade::register_event<reshade::addon_event::init_device>(on_init_device);
     mb_log("registered init_device");
     reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
