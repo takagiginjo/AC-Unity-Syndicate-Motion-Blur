@@ -3,6 +3,9 @@ using Microsoft::WRL::ComPtr;
 namespace enhanced {
 static bool enabled=true; static float shutter=50.f, reject=10.f; static int debug=0;
 static bool frame_valid=false, reported=false;
+static const char* status="Waiting for DLAA delivery";
+static unsigned last_status_frame=0;
+static void note(const char* reason){if(strcmp(status,reason)!=0 || g_frame-last_status_frame>=600){status=reason;last_status_frame=g_frame;logf("Unity Enhanced: %s",reason);}}
 static ComPtr<ID3D11VertexShader> vs;
 static ComPtr<ID3D11PixelShader> ps;
 static ComPtr<ID3D11SamplerState> sampler;
@@ -31,9 +34,9 @@ static void overlay(effect_runtime*){
  ImGui::RadioButton("Velocity",&debug,1); ImGui::SameLine();
  ImGui::RadioButton("Depth",&debug,2);
  ImGui::TextUnformatted("32 samples | Post-DLAA | Experimental");
- ImGui::TextUnformatted(reported?"Blur pass has executed":"Waiting for a valid DLAA frame");
+ ImGui::TextUnformatted(status);
 }
-static void reset(){vs.Reset();ps.Reset();sampler.Reset();cb.Reset();scratch.Reset();color.Reset();width=height=0;fmt=viewfmt=DXGI_FORMAT_UNKNOWN;reported=false;frame_valid=false;}
+static void reset(){vs.Reset();ps.Reset();sampler.Reset();cb.Reset();scratch.Reset();color.Reset();width=height=0;fmt=viewfmt=DXGI_FORMAT_UNKNOWN;reported=false;frame_valid=false;status="Waiting for DLAA delivery";last_status_frame=0;}
 static const char* shader=R"HLSL(
 Texture2D<float4> Scene:register(t0);
 Texture2D<float2> Motion:register(t1);
@@ -70,9 +73,9 @@ static bool init(ID3D11Device* d){
  if(vs&&ps&&sampler&&cb)return true;
  ComPtr<ID3DBlob> vb,pb,err;
  HRESULT hr=D3DCompile(shader,strlen(shader),"UnityEnhanced",nullptr,nullptr,"VS","vs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&vb,&err);
- if(FAILED(hr)){logf("Enhanced VS compile failed: %s",err?(const char*)err->GetBufferPointer():"");return false;}
+ if(FAILED(hr)){note("Vertex shader compilation failed");logf("Enhanced VS compile failed: %s",err?(const char*)err->GetBufferPointer():"");return false;}
  err.Reset();hr=D3DCompile(shader,strlen(shader),"UnityEnhanced",nullptr,nullptr,"PS","ps_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&pb,&err);
- if(FAILED(hr)){logf("Enhanced PS compile failed: %s",err?(const char*)err->GetBufferPointer():"");return false;}
+ if(FAILED(hr)){note("Pixel shader compilation failed");logf("Enhanced PS compile failed: %s",err?(const char*)err->GetBufferPointer():"");return false;}
  if(FAILED(d->CreateVertexShader(vb->GetBufferPointer(),vb->GetBufferSize(),nullptr,vs.ReleaseAndGetAddressOf()))||
     FAILED(d->CreatePixelShader(pb->GetBufferPointer(),pb->GetBufferSize(),nullptr,ps.ReleaseAndGetAddressOf())))return false;
  D3D11_SAMPLER_DESC sd{};sd.Filter=D3D11_FILTER_MIN_MAG_MIP_LINEAR;sd.AddressU=sd.AddressV=sd.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;sd.ComparisonFunc=D3D11_COMPARISON_NEVER;sd.MaxLOD=D3D11_FLOAT32_MAX;
@@ -87,27 +90,43 @@ static bool same_size(ID3D11ShaderResourceView* v,UINT w,UINT h){
  if(!v)return false;ComPtr<ID3D11Resource> r;v->GetResource(&r);ComPtr<ID3D11Texture2D> t;
  if(FAILED(r.As(&t)))return false;D3D11_TEXTURE2D_DESC d{};t->GetDesc(&d);
  D3D11_SHADER_RESOURCE_VIEW_DESC vd{};v->GetDesc(&vd);
- return d.Width==w&&d.Height==h&&d.SampleDesc.Count==1&&vd.ViewDimension==D3D11_SRV_DIMENSION_TEXTURE2D&&vd.Texture2D.MostDetailedMip==0;
+ if(vd.ViewDimension!=D3D11_SRV_DIMENSION_TEXTURE2D)return false;
+ const UINT mip=vd.Texture2D.MostDetailedMip;
+ return std::max(1u,d.Width>>mip)==w&&std::max(1u,d.Height>>mip)==h&&d.SampleDesc.Count==1;
 }
 static void apply(effect_runtime* rt,ID3D11DeviceContext* ctx,resource_view target){
- if((!enabled&&debug==0)||(!debug&&shutter<=0)||!frame_valid||!target.handle)return;
+ if((!enabled&&debug==0)||(!debug&&shutter<=0)){note("Motion blur disabled");return;}
+ if(!frame_valid){note("Camera history invalid / cut");return;}
+ if(!target.handle){note("No TAA output RTV");return;}
  auto* out=reinterpret_cast<ID3D11RenderTargetView*>(target.handle);
- ComPtr<ID3D11Resource> res;out->GetResource(&res);ComPtr<ID3D11Texture2D> tex;if(FAILED(res.As(&tex)))return;
+ ComPtr<ID3D11Resource> res;out->GetResource(&res);ComPtr<ID3D11Texture2D> tex;if(FAILED(res.As(&tex))){note("TAA output is not Texture2D");return;}
  D3D11_TEXTURE2D_DESC td{};tex->GetDesc(&td);D3D11_RENDER_TARGET_VIEW_DESC rd{};out->GetDesc(&rd);
- if(td.SampleDesc.Count!=1||td.ArraySize!=1||td.MipLevels!=1||rd.ViewDimension!=D3D11_RTV_DIMENSION_TEXTURE2D||rd.Texture2D.MipSlice!=0)return;
- if(td.Width!=g_width||td.Height!=g_height)return;
+ UINT mip=0,slice=0;
+ if(rd.ViewDimension==D3D11_RTV_DIMENSION_TEXTURE2D)mip=rd.Texture2D.MipSlice;
+ else if(rd.ViewDimension==D3D11_RTV_DIMENSION_TEXTURE2DARRAY&&rd.Texture2DArray.ArraySize==1){mip=rd.Texture2DArray.MipSlice;slice=rd.Texture2DArray.FirstArraySlice;}
+ else {note("Unsupported TAA output view dimension");return;}
+ if(td.SampleDesc.Count!=1||mip>=td.MipLevels||slice>=td.ArraySize){note("Unsupported TAA target subresource");return;}
+ const UINT w=std::max(1u,td.Width>>mip),h=std::max(1u,td.Height>>mip);
+ const UINT src_sub=D3D11CalcSubresource(mip,slice,td.MipLevels);
  auto* mv=binding(rt,"DLSS5_MV");auto* depth=binding(rt,"DLSS5_Depth");
- if(!same_size(mv,td.Width,td.Height)||!same_size(depth,td.Width,td.Height))return;
- ComPtr<ID3D11Device> d;ctx->GetDevice(&d);if(!init(d.Get()))return;
- if(!scratch||!color||width!=td.Width||height!=td.Height||fmt!=td.Format||viewfmt!=rd.Format){
-  scratch.Reset();color.Reset();D3D11_TEXTURE2D_DESC s=td;s.Usage=D3D11_USAGE_DEFAULT;s.BindFlags=D3D11_BIND_SHADER_RESOURCE;s.CPUAccessFlags=0;s.MiscFlags=0;
-  if(FAILED(d->CreateTexture2D(&s,nullptr,&scratch)))return;
+ if(!mv||!depth){note("DLAA guide SRV missing");return;}
+ if(!same_size(mv,w,h)||!same_size(depth,w,h)){
+  if(strcmp(status,"DLAA guide size/view mismatch")!=0)logf("Enhanced target %ux%u mip %u slice %u format %u view %u runtime %ux%u",w,h,mip,slice,(unsigned)td.Format,(unsigned)rd.ViewDimension,g_width,g_height);
+  note("DLAA guide size/view mismatch");return;
+ }
+ ComPtr<ID3D11Device> d;ctx->GetDevice(&d);if(!init(d.Get())){note("Blur shader/state initialization failed");return;}
+ if(!scratch||!color||width!=w||height!=h||fmt!=td.Format||viewfmt!=rd.Format){
+  scratch.Reset();color.Reset();D3D11_TEXTURE2D_DESC s{};s.Width=w;s.Height=h;s.MipLevels=1;s.ArraySize=1;s.Format=td.Format;s.SampleDesc.Count=1;s.Usage=D3D11_USAGE_DEFAULT;s.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+  HRESULT hr=d->CreateTexture2D(&s,nullptr,&scratch);
+  if(FAILED(hr)){if(strcmp(status,"Scratch texture creation failed")!=0)logf("Enhanced scratch HRESULT %08x format %u",(unsigned)hr,(unsigned)td.Format);note("Scratch texture creation failed");return;}
   D3D11_SHADER_RESOURCE_VIEW_DESC sv{};sv.Format=rd.Format;sv.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2D;sv.Texture2D.MipLevels=1;
-  if(FAILED(d->CreateShaderResourceView(scratch.Get(),&sv,&color)))return;
-  width=td.Width;height=td.Height;fmt=td.Format;viewfmt=rd.Format;
+  hr=d->CreateShaderResourceView(scratch.Get(),&sv,&color);
+  if(FAILED(hr)){if(strcmp(status,"Scratch SRV creation failed")!=0)logf("Enhanced SRV HRESULT %08x format %u",(unsigned)hr,(unsigned)rd.Format);note("Scratch SRV creation failed");return;}
+  width=w;height=h;fmt=td.Format;viewfmt=rd.Format;
+  logf("Enhanced output %ux%u resource %u view %u mips %u array %u subresource %u",w,h,(unsigned)td.Format,(unsigned)rd.Format,td.MipLevels,td.ArraySize,src_sub);
  }
  // The caller has swapped to an isolated D3D11 context state.
- ctx->ClearState();ctx->CopyResource(scratch.Get(),tex.Get());
+ ctx->ClearState();ctx->CopySubresourceRegion(scratch.Get(),0,0,0,0,tex.Get(),src_sub,nullptr);
  float p[8]={(float)width,(float)height,shutter,reject/100.f,(float)debug,0,0,0};ctx->UpdateSubresource(cb.Get(),0,nullptr,p,0,0);
  D3D11_VIEWPORT vp{0,0,(float)width,(float)height,0,1};ctx->RSSetViewports(1,&vp);
  ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);ctx->VSSetShader(vs.Get(),nullptr,0);ctx->PSSetShader(ps.Get(),nullptr,0);
@@ -115,5 +134,6 @@ static void apply(effect_runtime* rt,ID3D11DeviceContext* ctx,resource_view targ
  ID3D11ShaderResourceView* srvs[]={color.Get(),mv,depth};ctx->PSSetShaderResources(0,3,srvs);ctx->OMSetRenderTargets(1,&out,nullptr);ctx->Draw(3,0);
  ctx->ClearState();
  if(!reported){reported=true;logf("Unity Enhanced: 32-sample post-DLAA blur executed %ux%u",width,height);}
+ note("Post-DLAA blur pass active");
 }
 }
