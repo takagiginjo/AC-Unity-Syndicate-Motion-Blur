@@ -19,14 +19,14 @@ edit("core.cpp", [
      '\t\tcontext->CSSetShaderResources(0, 1, &g_depth_srv);\n\t\tif (enhanced_depth.Get() != g_depth_srv) enhanced_depth.Reset();\n\t}\n\t{\n\t\tID3D11UnorderedAccessView *const outputs[2]'),
     ('\t\t*view = g_output_srv;\n\t\treturn g_output;', '\t\t*view = g_output_srv;\n\t\treturn vector_mb::apply(context, g_output, view, enhanced_depth.Get(), eval.InReset != 0);'),
     ('\t*view = g_sharp_srv;\n\treturn g_sharp;', '\t*view = g_sharp_srv;\n\treturn vector_mb::apply(context, g_sharp, view, enhanced_depth.Get(), eval.InReset != 0);'),
-    ('CORE_EXPORT void core_set_hotkeys(bool enabled)', 'CORE_EXPORT void core_set_vector_mb(int enabled, int shutter, int tolerance, int debug) {\n\tvector_mb::enabled.store(enabled != 0);\n\tvector_mb::shutter.store(shutter < 0 ? 0 : shutter > 200 ? 200 : shutter);\n\tvector_mb::tolerance.store(tolerance < 1 ? 1 : tolerance > 50 ? 50 : tolerance);\n\tvector_mb::debug.store(debug < 0 || debug > 2 ? 0 : debug);\n}\nCORE_EXPORT unsigned core_vector_mb_frames() { return vector_mb::frames.load(); }\n\nCORE_EXPORT void core_set_hotkeys(bool enabled)'),
+    ('CORE_EXPORT void core_set_hotkeys(bool enabled)', 'CORE_EXPORT void core_set_vector_mb(int enabled, int shutter, int tolerance, int debug, int velocity_rejection) {\n\tvector_mb::enabled.store(enabled != 0);\n\tvector_mb::shutter.store(shutter < 0 ? 0 : shutter > 200 ? 200 : shutter);\n\tvector_mb::tolerance.store(tolerance < 1 ? 1 : tolerance > 50 ? 50 : tolerance);\n\tvector_mb::debug.store(debug < 0 || debug > 3 ? 0 : debug);\n\tvector_mb::motion_reject.store(velocity_rejection < 0 ? 0 : velocity_rejection > 100 ? 100 : velocity_rejection);\n}\nCORE_EXPORT unsigned core_vector_mb_frames() { return vector_mb::frames.load(); }\n\nCORE_EXPORT void core_set_hotkeys(bool enabled)'),
     ('\tstop_character_motion();\n\tstop_video_vsr();','\tstop_character_motion();\n\tstop_video_vsr();\n\tvector_mb::reset();')
 ])
 edit("host.h", [
-    ('extern "C" bool core_has_video_vsr();','extern "C" bool core_has_video_vsr();\nextern "C" void core_set_vector_mb(int,int,int,int);\nextern "C" unsigned core_vector_mb_frames();')
+    ('extern "C" bool core_has_video_vsr();','extern "C" bool core_has_video_vsr();\nextern "C" void core_set_vector_mb(int,int,int,int,int);\nextern "C" unsigned core_vector_mb_frames();')
 ])
 edit("loader.cpp", [
-    ('bool g_hotkeys_enabled = true;', 'bool g_hotkeys_enabled = true;\n#ifdef ACS_SINGLE\nbool g_mb_enabled = true;\nint g_mb_shutter = 50, g_mb_depth = 10, g_mb_debug = 0;\nvoid update_mb() { core_set_vector_mb(g_mb_enabled, g_mb_shutter, g_mb_depth, g_mb_debug); }\n#endif'),
+    ('bool g_hotkeys_enabled = true;', 'bool g_hotkeys_enabled = true;\n#ifdef ACS_SINGLE\nbool g_mb_enabled = true;\nint g_mb_shutter = 50, g_mb_depth = 10, g_mb_debug = 0, g_mb_velocity = 50;\nvoid update_mb() { core_set_vector_mb(g_mb_enabled, g_mb_shutter, g_mb_depth, g_mb_debug, g_mb_velocity); }\n#endif'),
     ('\tif (ImGui::Checkbox("Enable hotkeys", &g_hotkeys_enabled))',
      '''#ifdef ACS_SINGLE
     ImGui::Separator();
@@ -34,13 +34,16 @@ edit("loader.cpp", [
     bool mb_changed = ImGui::Checkbox("Vector Motion Blur", &g_mb_enabled);
     mb_changed |= ImGui::SliderInt("Shutter speed (%)", &g_mb_shutter, 0, 200);
     mb_changed |= ImGui::SliderInt("Depth tolerance (%)", &g_mb_depth, 1, 50);
-    const char *mb_modes[] = {"Normal", "Velocity", "Depth"};
-    mb_changed |= ImGui::Combo("Blur diagnostic", &g_mb_debug, mb_modes, 3);
+    mb_changed |= ImGui::SliderInt("Velocity rejection (%)", &g_mb_velocity, 0, 100);
+    const char *mb_modes[] = {"Normal", "Velocity", "Depth", "Rejection coverage"};
+    mb_changed |= ImGui::Combo("Blur diagnostic", &g_mb_debug, mb_modes, 4);
+    if (g_mb_debug == 3) ImGui::TextUnformatted("Blue: low motion | red: rejected | green: accepted");
     if (mb_changed) {
         update_mb();
         reshade::set_config_value(nullptr, "SyndicateIntegrated", "Enabled", g_mb_enabled);
         reshade::set_config_value(nullptr, "SyndicateIntegrated", "Shutter", g_mb_shutter);
         reshade::set_config_value(nullptr, "SyndicateIntegrated", "DepthTolerance", g_mb_depth);
+        reshade::set_config_value(nullptr, "SyndicateIntegrated", "VelocityRejection", g_mb_velocity);
     }
     ImGui::Text("32 taps | DLSS motion field | blur passes %u", core_vector_mb_frames());
     ImGui::TextDisabled("Player-specific mask not yet implemented");
@@ -51,6 +54,7 @@ edit("loader.cpp", [
         reshade::get_config_value(nullptr, "SyndicateIntegrated", "Enabled", g_mb_enabled);
         reshade::get_config_value(nullptr, "SyndicateIntegrated", "Shutter", g_mb_shutter);
         reshade::get_config_value(nullptr, "SyndicateIntegrated", "DepthTolerance", g_mb_depth);
+        reshade::get_config_value(nullptr, "SyndicateIntegrated", "VelocityRejection", g_mb_velocity);
         update_mb();
 #endif'''),
     ('extern "C" __declspec(dllexport) const char *NAME = "AC Syndicate DLSS";',

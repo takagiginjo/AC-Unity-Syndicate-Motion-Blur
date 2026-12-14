@@ -1,7 +1,7 @@
 // Unity Enhanced experimental post-DLAA blur. Original upstream hook remains MIT.
 using Microsoft::WRL::ComPtr;
 namespace enhanced {
-static bool enabled=true; static float shutter=50.f, reject=10.f; static int debug=0;
+static bool enabled=true; static float shutter=50.f, reject=10.f, motion_reject=50.f; static int debug=0;
 static bool frame_valid=false, reported=false;
 static const char* status="Waiting for DLAA delivery";
 static unsigned last_status_frame=0;
@@ -18,22 +18,27 @@ static void load(){
  auto p=settings(); enabled=GetPrivateProfileIntW(L"MotionBlur",L"Enabled",1,p.c_str())!=0;
  shutter=(float)GetPrivateProfileIntW(L"MotionBlur",L"Shutter",50,p.c_str());
  reject=(float)GetPrivateProfileIntW(L"MotionBlur",L"DepthTolerance",10,p.c_str());
+ motion_reject=std::clamp((float)GetPrivateProfileIntW(L"MotionBlur",L"VelocityRejection",50,p.c_str()),0.f,100.f);
  shutter=std::clamp(shutter,0.f,200.f); reject=std::clamp(reject,1.f,50.f);
 }
 static void save(){
  auto p=settings(); WritePrivateProfileStringW(L"MotionBlur",L"Enabled",enabled?L"1":L"0",p.c_str());
  WritePrivateProfileStringW(L"MotionBlur",L"Shutter",std::to_wstring((int)shutter).c_str(),p.c_str());
  WritePrivateProfileStringW(L"MotionBlur",L"DepthTolerance",std::to_wstring((int)reject).c_str(),p.c_str());
+ WritePrivateProfileStringW(L"MotionBlur",L"VelocityRejection",std::to_wstring((int)motion_reject).c_str(),p.c_str());
 }
 static void overlay(effect_runtime*){
  bool changed=ImGui::Checkbox("Vector Motion Blur",&enabled);
  changed|=ImGui::SliderFloat("Shutter speed (%)",&shutter,0.f,200.f,"%.0f");
  changed|=ImGui::SliderFloat("Depth tolerance (%)",&reject,1.f,50.f,"%.0f");
+ changed|=ImGui::SliderFloat("Velocity rejection (%)",&motion_reject,0.f,100.f,"%.0f");
  if(changed)save();
  ImGui::RadioButton("Normal",&debug,0); ImGui::SameLine();
  ImGui::RadioButton("Velocity",&debug,1); ImGui::SameLine();
  ImGui::RadioButton("Depth",&debug,2);
- ImGui::TextUnformatted("32 samples | Post-DLAA | Experimental");
+ ImGui::RadioButton("Rejection coverage",&debug,3);
+ ImGui::TextUnformatted("32 samples | Post-DLAA | Shared rejection v2");
+ if(debug==3)ImGui::TextUnformatted("Blue: low motion | red: rejected | green: accepted");
  ImGui::TextUnformatted(status);
 }
 static void reset(){vs.Reset();ps.Reset();sampler.Reset();cb.Reset();scratch.Reset();color.Reset();width=height=0;fmt=viewfmt=DXGI_FORMAT_UNKNOWN;reported=false;frame_valid=false;status="Waiting for DLAA delivery";last_status_frame=0;}
@@ -42,30 +47,46 @@ Texture2D<float4> Scene:register(t0);
 Texture2D<float2> Motion:register(t1);
 Texture2D<float> Depth:register(t2);
 SamplerState LinearClamp:register(s0);
-cbuffer Params:register(b0){float2 Size;float Shutter;float Tolerance;float Debug;float3 Pad;}
+cbuffer Params:register(b0){float2 Size;float Shutter;float Tolerance;float Debug;float VelocityRejection;float2 Pad;}
 struct V{float4 pos:SV_Position;float2 uv:TEXCOORD0;};
 V VS(uint id:SV_VertexID){V o;float2 p=float2((id<<1)&2,id&2);o.uv=p;o.pos=float4(p*float2(2,-2)+float2(-1,1),0,1);return o;}
 int2 coord(float2 uv){return clamp(int2(uv*Size),int2(0,0),int2(Size)-1);}
 bool finite2(float2 v){return all(isfinite(v));}
+
+// Shared Unity/Syndicate rejection. Same-direction animated motion can differ
+// in magnitude without being a different surface. Never bypass the depth gate.
+float mb_weight(float z,float d,float2 v,float2 m,float tol,float rejection){
+ float dd=abs(z-d)/max(max(abs(z),abs(d)),1e-5);
+ float dw=1-smoothstep(tol*.55,tol,dd);
+ float a=length(v),b=length(m);
+ float cosine=dot(v,m)/max(a*b,1e-4);
+ float direction=1-smoothstep(-.15,.75,cosine);
+ float mag=abs(a-b)/max(max(a,b),1.0);
+ float magnitude=smoothstep(.55,.98,mag);
+ float stationary=1-smoothstep(.35,1.5,b);
+ float conflict=max(direction*.85,max(magnitude*.6,stationary*.85));
+ float vw=1-saturate(rejection)*conflict;
+ return dw*dw*vw;
+}
+
 float4 PS(V i):SV_Target{
  float2 uv=i.pos.xy/Size;int2 p=coord(uv);
  float4 orig=Scene.Load(int3(p,0));float2 v=Motion.Load(int3(p,0));float z=Depth.Load(int3(p,0));
  if(!finite2(v)||!isfinite(z))return orig;
- if(Debug>1.5)return float4(saturate(log2(1+max(0,z)*1000)/10).xxx,1);
- if(Debug>0.5)return float4(saturate(0.5+v/64),saturate(length(v)/32),1);
- float speed=length(v);if(speed<0.75||Shutter<=0)return orig;
+ if(Debug>1.5&&Debug<2.5)return float4(saturate(log2(1+max(0,z)*1000)/10).xxx,1);
+ if(Debug>0.5&&Debug<1.5)return float4(saturate(0.5+v/64),saturate(length(v)/32),1);
+ float speed=length(v);if(speed<0.75||Shutter<=0)return Debug>2.5?float4(0,0,1,1):orig;
  float2 delta=v*(Shutter/100);delta*=min(1.0,96.0/max(length(delta),0.001));delta/=Size;
  float4 sum=orig;float weight=1;
  [loop]for(int k=0;k<32;k++){
   float t=(k+0.5)/32.0-0.5;float2 q=uv+delta*t;
-  if(any(q<0)||any(q>1))continue;
+  if(any(q<0)||any(q>=1))continue;
   int2 qp=coord(q);float d=Depth.Load(int3(qp,0));float2 m=Motion.Load(int3(qp,0));
   if(!isfinite(d)||!finite2(m))continue;
-  float dd=abs(z-d)/max(max(abs(z),abs(d)),0.00001);
-  float dw=1-smoothstep(Tolerance*0.5,Tolerance,dd);
-  float vw=1-smoothstep(max(1.5,speed*0.35),max(4.0,speed*0.95),length(m-v));
-  float w=dw*vw;sum+=Scene.SampleLevel(LinearClamp,q,0)*w;weight+=w;
+  float w=mb_weight(z,d,v,m,Tolerance,VelocityRejection);
+  sum+=Scene.Load(int3(qp,0))*w;weight+=w;
  }
+ if(Debug>2.5){float coverage=saturate((weight-1)/32);return float4(1-coverage,coverage,0,1);}
  return float4((sum/weight).rgb,orig.a);
 }
 )HLSL";
@@ -127,7 +148,7 @@ static void apply(effect_runtime* rt,ID3D11DeviceContext* ctx,resource_view targ
  }
  // The caller has swapped to an isolated D3D11 context state.
  ctx->ClearState();ctx->CopySubresourceRegion(scratch.Get(),0,0,0,0,tex.Get(),src_sub,nullptr);
- float p[8]={(float)width,(float)height,shutter,reject/100.f,(float)debug,0,0,0};ctx->UpdateSubresource(cb.Get(),0,nullptr,p,0,0);
+ float p[8]={(float)width,(float)height,shutter,reject/100.f,(float)debug,motion_reject/100.f,0,0};ctx->UpdateSubresource(cb.Get(),0,nullptr,p,0,0);
  D3D11_VIEWPORT vp{0,0,(float)width,(float)height,0,1};ctx->RSSetViewports(1,&vp);
  ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);ctx->VSSetShader(vs.Get(),nullptr,0);ctx->PSSetShader(ps.Get(),nullptr,0);
  ID3D11Buffer* b=cb.Get();ctx->PSSetConstantBuffers(0,1,&b);ID3D11SamplerState* sm=sampler.Get();ctx->PSSetSamplers(0,1,&sm);

@@ -1,7 +1,7 @@
 // Original enhancement to Gabarsolon's MIT-licensed acsyndicate.
 using Microsoft::WRL::ComPtr;
 namespace vector_mb {
-std::atomic<int> enabled{1}, shutter{50}, tolerance{10}, debug{0};
+std::atomic<int> enabled{1}, shutter{50}, tolerance{10}, debug{0}, motion_reject{50};
 std::atomic<unsigned> frames{0};
 static ComPtr<ID3D11ComputeShader> cs;
 static ComPtr<ID3D11Buffer> constants;
@@ -23,7 +23,7 @@ static bool prepare(const D3D11_TEXTURE2D_DESC& d){
   if(FAILED(hr)){status("compute shader initialization failed");return false;}
  }
  if(!constants){
-  D3D11_BUFFER_DESC cb{};cb.ByteWidth=16;cb.Usage=D3D11_USAGE_DEFAULT;cb.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
+  D3D11_BUFFER_DESC cb{};cb.ByteWidth=32;cb.Usage=D3D11_USAGE_DEFAULT;cb.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
   if(FAILED(g_device->CreateBuffer(&cb,nullptr,constants.GetAddressOf()))){status("constant buffer initialization failed");return false;}
  }
  D3D11_TEXTURE2D_DESC old{};if(output)output->GetDesc(&old);
@@ -57,7 +57,7 @@ static ID3D11Texture2D* apply(ID3D11DeviceContext* ctx,ID3D11Texture2D* scene,ID
  if(!prepare(sd))return scene;
  ComPtr<ID3D11ShaderResourceView> mv;
  if(FAILED(g_device->CreateShaderResourceView(g_motion,nullptr,mv.GetAddressOf()))){status("motion SRV unavailable");return scene;}
- const float p[4]={shutter.load()*.01f,tolerance.load()*.01f,float(debug.load()),96.f};
+ const float p[8]={shutter.load()*.01f,tolerance.load()*.01f,float(debug.load()),96.f,motion_reject.load()*.01f,0,0,0};
  ctx->ClearState();
  ctx->UpdateSubresource(constants.Get(),0,nullptr,p,0,0);
  ID3D11ShaderResourceView* srvs[]={*view,mv.Get(),depth};ID3D11UnorderedAccessView* u=output_uav.Get();ID3D11Buffer* cb=constants.Get();
