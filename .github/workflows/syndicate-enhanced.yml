@@ -1,0 +1,36 @@
+name: Syndicate Enhanced experimental
+on:
+  push:
+    branches: [unity-enhanced-exp]
+    paths: ['syndicate-enhanced/**', '.github/workflows/syndicate-enhanced.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - shell: pwsh
+        run: |
+          git clone --depth 1 --branch v6.8.0 https://github.com/crosire/reshade.git reshade
+          if ($LASTEXITCODE) { throw 'ReShade SDK failed' }
+          git -C reshade submodule update --init --depth 1 deps/imgui
+          if ($LASTEXITCODE) { throw 'ImGui failed' }
+          $fxc=Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/fxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          & $fxc.FullName /nologo /T cs_5_0 /E main /O3 /Fh syndicate-enhanced/motionblur.h /Vn motionblur_cs syndicate-enhanced/VectorMB.hlsl
+          if ($LASTEXITCODE) { throw 'Shader failed' }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          cl.exe /nologo /std:c++20 /EHsc /O2 /MT /LD /Ireshade/include /Ireshade/deps/imgui /Isyndicate-enhanced syndicate-enhanced/Syndicate.cpp d3d11.lib d3dcompiler.lib user32.lib /link /MACHINE:X64 /OUT:dist/SyndicateEnhanced.addon64
+          if ($LASTEXITCODE) { throw 'Build failed' }
+          Copy-Item syndicate-enhanced/README.md dist/README.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ACS-Enhanced-v0.1.0-exp
+          path: |
+            dist/SyndicateEnhanced.addon64
+            dist/README.md
+          if-no-files-found: error
