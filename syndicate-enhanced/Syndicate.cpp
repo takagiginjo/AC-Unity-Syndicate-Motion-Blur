@@ -47,6 +47,7 @@
 #include <shared_mutex>
 #include <string>
 #include <unordered_set>
+#include <unordered_map>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
@@ -178,7 +179,7 @@ static void on_init_pipeline(device *dev, pipeline_layout, uint32_t count, const
         const shader_desc *desc = static_cast<const shader_desc *>(subobjects[i].data);
         if(desc&&desc->code&&desc->code_size==7664&&crc(desc->code,desc->code_size)==0xCCAC4BDD){std::unique_lock<std::shared_mutex> lock(g_taa_mutex);g_tonemap_ps.insert(reinterpret_cast<void*>(pipe.handle));mb_log("Tone-map candidate detected");}
         if(desc&&desc->code&&((desc->code_size==2724&&(crc(desc->code,desc->code_size)==0x01FF6051||crc(desc->code,desc->code_size)==0xD263AFB1||crc(desc->code,desc->code_size)==0xC4DCA4EC)))){std::unique_lock<std::shared_mutex> lock(g_taa_mutex);g_vector_ps.insert(reinterpret_cast<void*>(pipe.handle));mb_log("Extraction shader detected");}
-        if (!desc || !desc->code || desc->code_size == 0 || !contains(desc->code, desc->code_size, "TXAA_PV"))
+        if (true || !desc || !desc->code || desc->code_size == 0 || !contains(desc->code, desc->code_size, "TXAA_PV"))
             continue;
 
         // The marker shaders bind nothing of their own; the real TXAA shaders
@@ -258,6 +259,8 @@ static int decode_mode=0;
 static bool independent=true;
 static thread_local bool inside_native=false;
 static unsigned tone_draws=0, tone_skips=0;
+static unsigned producer_hits=0, producer_rejects=0;
+static std::unordered_map<command_list*,bool> producer_bound;
 static ComPtr<ID3D11ShaderResourceView> tone_srv;
 static int rejection=100,near_protection=0;
 static bool reverse_depth=true;
@@ -441,17 +444,17 @@ static bool ensure_resources(ID3D11Device *dev, const D3D11_TEXTURE2D_DESC &desc
 // a stencil plane we can read is a candidate for the scene's.
 static void capture_vector(ID3D11DeviceContext* ctx){
  ComPtr<ID3D11RenderTargetView> rt;ctx->OMGetRenderTargets(1,rt.GetAddressOf(),nullptr);
- if(!rt)return;ComPtr<ID3D11Resource> res;rt->GetResource(res.GetAddressOf());ComPtr<ID3D11Texture2D> tex;if(!res||FAILED(res.As(&tex)))return;
+ if(!rt){if(++producer_rejects<=8)mb_log("Producer: no RTV");return;}ComPtr<ID3D11Resource> res;rt->GetResource(res.GetAddressOf());ComPtr<ID3D11Texture2D> tex;if(!res||FAILED(res.As(&tex))){if(++producer_rejects<=8)mb_log("Producer: RTV not Texture2D");return;}
  D3D11_TEXTURE2D_DESC td{};tex->GetDesc(&td);D3D11_RENDER_TARGET_VIEW_DESC rd{};rt->GetDesc(&rd);
- if(td.SampleDesc.Count!=1||td.ArraySize!=1||td.MipLevels!=1||td.Width<640||td.Height<360||rd.ViewDimension!=D3D11_RTV_DIMENSION_TEXTURE2D)return;
- if(vector_count==0&&g_frame%120==0)mb_log("Candidate vector RTV %ux%u resource fmt %u view fmt %u",td.Width,td.Height,unsigned(td.Format),unsigned(rd.Format));
- if(rd.Format!=DXGI_FORMAT_R10G10B10A2_UNORM)return;
+ if(producer_hits<=12)mb_log("Producer RTV %ux%u resource %u view %u samples %u mips %u array %u dim %u",td.Width,td.Height,unsigned(td.Format),unsigned(rd.Format),td.SampleDesc.Count,td.MipLevels,td.ArraySize,unsigned(rd.ViewDimension));
+ if(td.SampleDesc.Count!=1||td.ArraySize!=1||td.MipLevels!=1||td.Width<640||td.Height<360||rd.ViewDimension!=D3D11_RTV_DIMENSION_TEXTURE2D){++producer_rejects;return;}
+ if(rd.Format!=DXGI_FORMAT_R10G10B10A2_UNORM&&rd.Format!=DXGI_FORMAT_R8G8B8A8_UNORM&&rd.Format!=DXGI_FORMAT_R16G16B16A16_FLOAT&&rd.Format!=DXGI_FORMAT_R16G16_FLOAT){++producer_rejects;return;}
  ComPtr<ID3D11Device> dev;ctx->GetDevice(dev.GetAddressOf());note_device(dev.Get());
  if(vector_copy.Get()!=tex.Get()||!vector_srv){
   D3D11_SHADER_RESOURCE_VIEW_DESC sv{};sv.Format=rd.Format;sv.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2D;sv.Texture2D.MipLevels=1;
   ComPtr<ID3D11ShaderResourceView> v;
   HRESULT hr=dev->CreateShaderResourceView(tex.Get(),&sv,v.GetAddressOf());
-  if(FAILED(hr)){if(vector_count==0&&g_frame%120==0)mb_log("Vector SRV failed %08x",unsigned(hr));return;}
+  if(FAILED(hr)){if(++producer_rejects<=12)mb_log("Vector SRV failed %08x",unsigned(hr));return;}
   vector_copy=tex;vector_srv=v;
  }
  ctx->PSGetShaderResources(0,1,g_depth.ReleaseAndGetAddressOf());
@@ -735,18 +738,27 @@ static void process(command_list *cmd)
 
     ComPtr<ID3D11PixelShader> ps;
     ctx->PSGetShader(ps.GetAddressOf(), nullptr, nullptr);
-    if(ps&&is_vector_ps(ps.Get()))capture_vector(ctx);
+    auto it=producer_bound.find(cmd);
+    if((it!=producer_bound.end()&&it->second)||(ps&&is_vector_ps(ps.Get()))){++producer_hits;capture_vector(ctx);}
     // Do not intercept TXAA or alter DLSS history.
 }
 
 // A deferred context can end right after its TXAA draw, with no later draw to
 // trigger the blur. Do it as the list closes.
+static void on_bind_pipeline(command_list *cmd,pipeline_stage stages,pipeline p)
+{
+ if(inside_native||cmd->get_device()->get_api()!=device_api::d3d11||(stages&pipeline_stage::pixel_shader)==0)return;
+ std::lock_guard<std::mutex> lock(g_state_mutex);
+ producer_bound[cmd]=is_vector_ps(reinterpret_cast<void*>(p.handle));
+}
+static void on_destroy_command_list(command_list *cmd){std::lock_guard<std::mutex> lock(g_state_mutex);producer_bound.erase(cmd);}
 static void on_close_command_list(command_list *cmd)
 {
     ID3D11DeviceContext *ctx = nullptr;
     if (inside_native || !g_settings.enabled || !d3d11_context(cmd, &ctx))
         return;
     std::lock_guard<std::mutex> lock(g_state_mutex);
+    producer_bound.erase(cmd);
     finish_vector(ctx);
     if (g_pending && g_pending_ctx == ctx)
     {
@@ -843,10 +855,7 @@ static void on_present(effect_runtime *)
     g_pending = false; // nothing carries over from one frame to the next
     g_pending_ctx = nullptr;
     if (g_frame == 300 || g_frame == 1800 || g_frame % 7200 == 0)
-        mb_log("frame %u: %u TXAA shaders known, draws seen: %u immediate, %u deferred; TXAA draws %u, blurs %u; "
-               "constant buffer %s; TXAA draw skipped: no render target %u, no depth %u, not a 2D texture %u",
-               g_frame, g_taa_found, g_stats.draws_immediate, g_stats.draws_deferred, g_stats.taa_draws,
-               g_stats.blurs, g_cb_ok ? "ok" : "missing", g_stats.no_render_target, g_stats.no_depth, g_stats.not_2d);
+        mb_log("frame %u: producer draws %u, rejected %u, vector acquisitions %u, tone substitutions %u, skips %u, blur passes %u",g_frame,producer_hits,producer_rejects,vector_count,tone_draws,tone_skips,g_stats.blurs);
 }
 
 //----------------------------------------------------------------------------
@@ -879,7 +888,8 @@ static void draw_window(effect_runtime *)
     ImGui::SliderInt("Motion rejection",&rejection,0,100,"%d%%");
     ImGui::TextUnformatted("Player-only mask not yet implemented");
     ImGui::Checkbox("Reverse depth (if needed)",&reverse_depth);
-    ImGui::Text("Extraction copies: %u",vector_count);
+    ImGui::Text("Producer draws: %u | rejected: %u",producer_hits,producer_rejects);
+    ImGui::Text("Vector acquisitions: %u",vector_count);
     bool debug = g_settings.debug;
     if (ImGui::Checkbox("Show motion (debug)", &debug))
     {
@@ -890,8 +900,7 @@ static void draw_window(effect_runtime *)
         ImGui::SetTooltip("Replaces the image with the motion: red where things move sideways, green where they "
                           "move up or down, blue where something moves by itself.");
 
-    ImGui::TextDisabled("%u TXAA draws, %u blurs, constants %s, stencil %s", g_stats.taa_draws, g_stats.blurs,
-                        g_cb_ok ? "ok" : "missing", g_stencil ? "found" : "not found");
+    ImGui::TextDisabled("%u blur passes | No TXAA required",g_stats.blurs);
 }
 
 //----------------------------------------------------------------------------
@@ -903,7 +912,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE module, HMODULE reshade_
     if(_wcsicmp(name,L"ACS.exe")!=0)return false;
     if(!reshade::register_addon(module,reshade_module))return false;
     open_log(module);
-    mb_log("Syndicate Enhanced v0.1.0 camera-vector companion");
+    mb_log("Syndicate Enhanced v0.1.1 camera-vector companion");
     reshade::register_event<reshade::addon_event::init_device>(on_init_device);
     mb_log("registered init_device");
     reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
@@ -912,6 +921,8 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE module, HMODULE reshade_
     mb_log("registered init_pipeline");
     reshade::register_event<reshade::addon_event::destroy_pipeline>(on_destroy_pipeline);
     mb_log("registered destroy_pipeline");
+    reshade::register_event<reshade::addon_event::bind_pipeline>(on_bind_pipeline);
+    reshade::register_event<reshade::addon_event::destroy_command_list>(on_destroy_command_list);
     reshade::register_event<reshade::addon_event::draw>(on_draw);
     mb_log("registered draw");
     reshade::register_event<reshade::addon_event::draw_indexed>(on_draw_indexed);
@@ -940,6 +951,8 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE module, HMODULE reshad
     reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(on_draw_indirect);
     reshade::unregister_event<reshade::addon_event::draw_indexed>(on_draw_indexed);
     reshade::unregister_event<reshade::addon_event::draw>(on_draw);
+    reshade::unregister_event<reshade::addon_event::destroy_command_list>(on_destroy_command_list);
+    reshade::unregister_event<reshade::addon_event::bind_pipeline>(on_bind_pipeline);
     reshade::unregister_event<reshade::addon_event::destroy_pipeline>(on_destroy_pipeline);
     reshade::unregister_event<reshade::addon_event::init_pipeline>(on_init_pipeline);
     reshade::unregister_event<reshade::addon_event::destroy_device>(on_destroy_device);
