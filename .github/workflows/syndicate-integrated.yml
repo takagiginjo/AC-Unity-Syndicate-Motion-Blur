@@ -1,0 +1,56 @@
+name: Syndicate Integrated DLSS and Vector MB
+on:
+  push:
+    branches: [unity-enhanced-exp]
+    paths: ['syndicate-integrated/**', '.github/workflows/syndicate-integrated.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Fetch pinned upstream and SDKs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          git init upstream
+          git -C upstream remote add origin https://github.com/Gabarsolon/dlss-addons.git
+          git -C upstream fetch --depth 1 origin a63c3a034e4760758ccc0b4ead3c413d15d226b1
+          git -C upstream checkout --detach FETCH_HEAD
+          git clone --depth 1 --branch v6.8.0 https://github.com/crosire/reshade.git reshade
+          git -C reshade submodule update --init --depth 1 deps/imgui
+          git init ngx
+          git -C ngx remote add origin https://github.com/NVIDIA/DLSS.git
+          git -C ngx fetch --depth 1 --filter=blob:none origin 9981c6350dc58c0ce21f024fd65e31e851c31689
+          git -C ngx sparse-checkout init --cone
+          git -C ngx sparse-checkout set include lib/Windows_x86_64/x64
+          git -C ngx checkout --detach FETCH_HEAD
+      - name: Patch and compile
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python syndicate-integrated/patch.py
+          $fxc=Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/fxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          & $fxc.FullName /nologo /T cs_5_0 /E main /O3 /Fh upstream/acsyndicate/src/enhanced_mb_bytecode.h /Vn enhanced_mb_cs syndicate-integrated/VectorMB.hlsl
+          New-Item -ItemType Directory -Force dist | Out-Null
+          cl.exe /nologo /LD /EHsc /O2 /MD /W3 /std:c++20 /D_CRT_SECURE_NO_WARNINGS /DACS_SINGLE /Ireshade/include /Ireshade/deps/imgui /Ingx/include upstream/acsyndicate/src/loader.cpp upstream/acsyndicate/src/core.cpp /link /OUT:dist/acsdlss.addon64 ngx/lib/Windows_x86_64/x64/nvsdk_ngx_d.lib user32.lib advapi32.lib d3dcompiler.lib
+          Copy-Item upstream/LICENSE dist/UPSTREAM-LICENSE.txt
+          Copy-Item syndicate-integrated/README.md dist/README.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ACS-Integrated-VectorMB-v0.2.0-exp
+          path: |
+            dist/acsdlss.addon64
+            dist/UPSTREAM-LICENSE.txt
+            dist/README.md
+          if-no-files-found: error
