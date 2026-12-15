@@ -10,7 +10,7 @@ def edit(name, replacements):
         s = s.replace(old, new, 1)
     p.write_text(s, encoding="utf-8")
 edit("core.cpp", [
-    ('#include <shared_mutex>', '#include <shared_mutex>\n#include <wrl/client.h>\n#include "enhanced_mb_bytecode.h"'),
+    ('#include <shared_mutex>', '#include <shared_mutex>\n#include <algorithm>\n#include <wrl/client.h>\n#include "enhanced_mb_bytecode.h"'),
     ('float g_bias_strength = 1.0f;', 'float g_bias_strength = 1.0f;\nstd::atomic<int> g_enhanced_bias{100};'),
     ('float correction[4] = { g_jitter[0][0], g_jitter[0][1], g_bias_strength, 0 };', 'const float requested_bias = g_enhanced_bias.load(std::memory_order_relaxed) * .01f;\n\tif (g_bias_strength != requested_bias) { g_bias_strength = requested_bias; g_feature_needs_reset = true; log_line("Enhanced moving color bias %.2f", g_bias_strength); }\n\tfloat correction[4] = { g_jitter[0][0], g_jitter[0][1], g_bias_strength, 0 };'),
     ('g_sign = host->sign;', 'if (g_sign != host->sign) { g_sign = host->sign; g_feature_needs_reset = true; }'),
