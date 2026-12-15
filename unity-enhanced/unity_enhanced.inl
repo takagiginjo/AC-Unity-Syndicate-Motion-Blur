@@ -41,7 +41,7 @@ static void overlay(effect_runtime*){
  changed|=ImGui::SliderFloat("Shutter speed (%)",&shutter,0.f,200.f,"%.0f");
  changed|=ImGui::SliderFloat("Depth tolerance (%)",&reject,1.f,50.f,"%.0f");
  changed|=ImGui::SliderFloat("World depth rejection (%)",&world_depth,0.f,100.f,"%.0f");
- ImGui::TextUnformatted("0% = unrestricted static scenery; 100% = original depth gate.");
+ ImGui::TextUnformatted("0% = no depth rejection for any geometry; 100% = original gate.");
  changed|=ImGui::SliderFloat("Velocity rejection (%)",&motion_reject,0.f,100.f,"%.0f");
  const char* modes[]={"Off","All native moving marks","Near player candidate"};
  changed|=ImGui::Combo("Character mask mode",&mask_mode,modes,3);
@@ -53,7 +53,7 @@ static void overlay(effect_runtime*){
  ImGui::RadioButton("Depth",&debug,2);
  ImGui::RadioButton("Rejection coverage",&debug,3);
  ImGui::RadioButton("Character mask",&debug,4); ImGui::SameLine(); ImGui::RadioButton("Native moving marks",&debug,5);
- ImGui::TextUnformatted("32 samples | Post-DLAA | World depth separation v0.2.2");
+ ImGui::TextUnformatted("32 samples | Post-DLAA | Global depth separation v0.2.3");
  ImGui::TextUnformatted("White = protected candidate; raw marks are not player IDs.");
  if(debug==3)ImGui::TextUnformatted("Blue: low motion | red: rejected | green: accepted");
  ImGui::TextUnformatted(status);
@@ -84,8 +84,7 @@ float characterMask(int2 p,float2 uv,float z){
  return marked*nearWeight*(1-smoothstep(.75,1.0,radius));
 }
 
-// Static world surfaces can cross depth discontinuities during camera pans.
-// Retain original depth gate whenever either pixel is marked as moving, or marks are unavailable.
+// Global depth gate is independent of moving marks and character protection.
 float mb_weight(float z,float d,float2 v,float2 m,float tol,float rejection,float depthStrength){
  float dd=abs(z-d)/max(max(abs(z),abs(d)),1e-5);
  float dw=1-smoothstep(tol*.55,tol,dd);
@@ -108,7 +107,6 @@ float4 PS(V i):SV_Target{
  if(Debug>4.5)return float4((MaskAvailable>.5?rawMark(p):0).xxx,1);
  if(Debug>3.5)return float4(cm.xxx,1);
  float protect=cm*MaskStrength;
- float centerMark=MaskAvailable>.5?rawMark(p):1;
  if(Debug<.5&&protect>=.999)return orig;
  if(Debug>1.5&&Debug<2.5)return float4(saturate(log2(1+max(0,z)*1000)/10).xxx,1);
  if(Debug>0.5&&Debug<1.5)return float4(saturate(0.5+v/64),saturate(length(v)/32),1);
@@ -120,8 +118,7 @@ float4 PS(V i):SV_Target{
   if(any(q<0)||any(q>=1))continue;
   int2 qp=coord(q);float d=Depth.Load(int3(qp,0));float2 m=Motion.Load(int3(qp,0));
   if(!isfinite(d)||!finite2(m))continue;
-  float depthStrength=1;
-  [branch] if(MaskAvailable>.5&&centerMark<.5&&WorldDepthRejection<1)depthStrength=rawMark(qp)>.5?1:WorldDepthRejection;
+  float depthStrength=WorldDepthRejection;
   float w=mb_weight(z,d,v,m,Tolerance,VelocityRejection,depthStrength);
   [branch] if(MaskMode>.5&&MaskAvailable>.5&&MaskStrength>0)w*=1-MaskStrength*saturate(abs(cm-characterMask(qp,q,d)));
   sum+=Scene.Load(int3(qp,0))*w;weight+=w;

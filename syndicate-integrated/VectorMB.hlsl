@@ -20,8 +20,7 @@ float characterMask(int2 p,float2 uv,float z){
  return marked*nearWeight*(1-smoothstep(.75,1.0,radius));
 }
 
-// Static world surfaces can cross depth discontinuities during camera pans.
-// Retain original depth gate whenever either pixel is marked as moving, or marks are unavailable.
+// Global depth gate is independent of moving marks and character protection.
 float mb_weight(float z,float d,float2 v,float2 m,float tol,float rejection,float depthStrength){
  float dd=abs(z-d)/max(max(abs(z),abs(d)),1e-5);
  float dw=1-smoothstep(tol*.55,tol,dd);
@@ -48,7 +47,6 @@ void main(uint3 id:SV_DispatchThreadID){
  if(Debug>4.5){float m=MaskAvailable>.5?rawMark(p):0;Output[id.xy]=float4(m.xxx,1);return;}
  if(Debug>3.5){Output[id.xy]=float4(cm.xxx,1);return;}
  float protect=cm*MaskStrength;
- float centerMark=MaskAvailable>.5?rawMark(p):1;
  if(Debug<.5&&protect>=.999){Output[id.xy]=center;return;}
  float2 px=mv*float2(outSize)/float2(renderSize);
  if(Debug>1.5&&Debug<2.5){Output[id.xy]=float4(saturate(log2(1+max(z,0)*1000)/10).xxx,1);return;}
@@ -63,8 +61,7 @@ void main(uint3 id:SV_DispatchThreadID){
   int2 q=guide(u,renderSize);
   float d=Depth.Load(int3(q,0));float2 v=Motion.Load(int3(q,0))*float2(outSize)/float2(renderSize);
   if(!isfinite(d)||!all(isfinite(v)))continue;
-  float depthStrength=1;
-  [branch] if(MaskAvailable>.5&&centerMark<.5&&WorldDepthRejection<1)depthStrength=rawMark(q)>.5?1:WorldDepthRejection;
+  float depthStrength=WorldDepthRejection;
   float w=mb_weight(z,d,px,v,Tolerance,VelocityRejection,depthStrength);
   [branch] if(MaskMode>.5&&MaskAvailable>.5&&MaskStrength>0)w*=1-MaskStrength*saturate(abs(cm-characterMask(q,u,d)));
   // Point colour sampling prevents leakage across rejected foreground edges.

@@ -35,7 +35,7 @@ edit("loader.cpp", [
     mb_changed |= ImGui::SliderInt("Shutter speed (%)", &g_mb_shutter, 0, 200);
     mb_changed |= ImGui::SliderInt("Depth tolerance (%)", &g_mb_depth, 1, 50);
     mb_changed |= ImGui::SliderInt("World depth rejection (%)",&g_mb_world_depth,0,100);
-    ImGui::TextUnformatted("0% = unrestricted static scenery; 100% = original depth gate.");
+    ImGui::TextUnformatted("0% = no depth rejection for any geometry; 100% = original gate.");
     mb_changed |= ImGui::SliderInt("Velocity rejection (%)", &g_mb_velocity, 0, 100);
     const char *mask_modes[]={"Off","All native moving marks","Near player candidate"};
     mb_changed |= ImGui::Combo("Character mask mode",&g_mb_mask,mask_modes,3);
