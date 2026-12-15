@@ -22,14 +22,14 @@ edit("core.cpp", [
      '\t\tcontext->CSSetShaderResources(0, 1, &g_depth_srv);\n\t\tif (enhanced_depth.Get() != g_depth_srv) enhanced_depth.Reset();\n\t\tenhanced_marks = g_marks;\n\t}\n\t{\n\t\tID3D11UnorderedAccessView *const outputs[2]'),
     ('\t\t*view = g_output_srv;\n\t\treturn g_output;', '\t\t*view = g_output_srv;\n\t\treturn vector_mb::apply(context, g_output, view, enhanced_depth.Get(), enhanced_marks.Get(), eval.InReset != 0);'),
     ('\t*view = g_sharp_srv;\n\treturn g_sharp;', '\t*view = g_sharp_srv;\n\treturn vector_mb::apply(context, g_sharp, view, enhanced_depth.Get(), enhanced_marks.Get(), eval.InReset != 0);'),
-    ('CORE_EXPORT void core_set_hotkeys(bool enabled)', 'CORE_EXPORT void core_set_vector_mb(int enabled, int shutter, int tolerance, int debug, int velocity_rejection, int mode, int strength, int near_depth, int world_depth) {\n\tvector_mb::enabled.store(enabled != 0);\n\tvector_mb::shutter.store(shutter < 0 ? 0 : shutter > 200 ? 200 : shutter);\n\tvector_mb::tolerance.store(tolerance < 1 ? 1 : tolerance > 50 ? 50 : tolerance);\n\tvector_mb::debug.store(debug < 0 || debug > 5 ? 0 : debug);\n\tvector_mb::motion_reject.store(velocity_rejection < 0 ? 0 : velocity_rejection > 100 ? 100 : velocity_rejection);\n\tvector_mb::mask_mode.store(mode < 0 || mode > 2 ? 0 : mode);\n\tvector_mb::mask_strength.store(strength < 0 ? 0 : strength > 100 ? 100 : strength);\n\tvector_mb::mask_near.store(near_depth < 1 ? 1 : near_depth > 100 ? 100 : near_depth);\n\tvector_mb::world_depth.store(world_depth < 0 ? 0 : world_depth > 100 ? 100 : world_depth);\n}\nCORE_EXPORT void core_set_enhanced_bias(int value) { g_enhanced_bias.store(value < 0 ? 0 : value > 100 ? 100 : value); }\nCORE_EXPORT unsigned core_vector_mb_frames() { return vector_mb::frames.load(); }\n\nCORE_EXPORT void core_set_hotkeys(bool enabled)'),
+    ('CORE_EXPORT void core_set_hotkeys(bool enabled)', 'CORE_EXPORT void core_set_vector_mb(int enabled, int shutter, int tolerance, int debug, int velocity_rejection, int mode, int strength, int near_depth, int world_depth) {\n\tvector_mb::enabled.store(enabled != 0);\n\tvector_mb::shutter.store(shutter < 0 ? 0 : shutter > 200 ? 200 : shutter);\n\tvector_mb::tolerance.store(tolerance < 1 ? 1 : tolerance > 50 ? 50 : tolerance);\n\tvector_mb::debug.store(debug < 0 || debug > 5 ? 0 : debug);\n\tvector_mb::motion_reject.store(velocity_rejection < 0 ? 0 : velocity_rejection > 100 ? 100 : velocity_rejection);\n\tvector_mb::mask_mode.store(mode < 0 || mode > 2 ? 0 : mode);\n\tvector_mb::mask_strength.store(strength < 0 ? 0 : strength > 100 ? 100 : strength);\n\tvector_mb::mask_near.store(near_depth < 1 ? 1 : near_depth > 100 ? 100 : near_depth);\n\tvector_mb::world_depth.store(world_depth < 0 ? 0 : world_depth > 100 ? 100 : world_depth);\n}\nCORE_EXPORT void core_set_enhanced_bias(int value) { g_enhanced_bias.store(value < 0 ? 0 : value > 100 ? 100 : value); }\nCORE_EXPORT void core_set_bleak(int p,int i,int c,int d) { bleak::preset.store(std::clamp(p,0,4)); bleak::intensity.store(std::clamp(i,0,100)); bleak::ca.store(std::clamp(c,0,300)); bleak::domain.store(std::clamp(d,0,1)); }\nCORE_EXPORT unsigned core_vector_mb_frames() { return vector_mb::frames.load(); }\n\nCORE_EXPORT void core_set_hotkeys(bool enabled)'),
     ('\tstop_character_motion();\n\tstop_video_vsr();','\tstop_character_motion();\n\tstop_video_vsr();\n\tvector_mb::reset();')
 ])
 edit("host.h", [
-    ('extern "C" bool core_has_video_vsr();','extern "C" bool core_has_video_vsr();\nextern "C" void core_set_vector_mb(int,int,int,int,int,int,int,int,int);\nextern "C" void core_set_enhanced_bias(int);\nextern "C" unsigned core_vector_mb_frames();')
+    ('extern "C" bool core_has_video_vsr();','extern "C" bool core_has_video_vsr();\nextern "C" void core_set_vector_mb(int,int,int,int,int,int,int,int,int);\nextern "C" void core_set_enhanced_bias(int);\nextern "C" void core_set_bleak(int,int,int,int);\nextern "C" unsigned core_vector_mb_frames();')
 ])
 edit("loader.cpp", [
-    ('bool g_hotkeys_enabled = true;', 'bool g_hotkeys_enabled = true;\n#ifdef ACS_SINGLE\nbool g_mb_enabled = true;\nint g_mb_shutter = 50, g_mb_depth = 10, g_mb_debug = 0, g_mb_velocity = 50, g_mb_mask=2, g_mb_protection=100, g_mb_near=15, g_mb_world_depth=0;\nint g_mb_bias=100;\nvoid update_mb() { core_set_enhanced_bias(g_mb_bias); core_set_vector_mb(g_mb_enabled, g_mb_shutter, g_mb_depth, g_mb_debug, g_mb_velocity,g_mb_mask,g_mb_protection,g_mb_near,g_mb_world_depth); }\n#endif'),
+    ('bool g_hotkeys_enabled = true;', 'bool g_hotkeys_enabled = true;\n#ifdef ACS_SINGLE\nbool g_mb_enabled = true;\nint g_mb_shutter = 50, g_mb_depth = 10, g_mb_debug = 0, g_mb_velocity = 50, g_mb_mask=2, g_mb_protection=100, g_mb_near=15, g_mb_world_depth=0;\nint g_mb_bias=100;\nint g_bleak_p=3,g_bleak_i=0,g_bleak_c=0,g_bleak_d=0;\nvoid update_mb() { core_set_bleak(g_bleak_p,g_bleak_i,g_bleak_c,g_bleak_d); core_set_enhanced_bias(g_mb_bias); core_set_vector_mb(g_mb_enabled, g_mb_shutter, g_mb_depth, g_mb_debug, g_mb_velocity,g_mb_mask,g_mb_protection,g_mb_near,g_mb_world_depth); }\n#endif'),
     ('\tif (ImGui::Checkbox("Enable hotkeys", &g_hotkeys_enabled))',
      '''#ifdef ACS_SINGLE
     ImGui::Separator();
@@ -50,8 +50,19 @@ edit("loader.cpp", [
     ImGui::Separator(); ImGui::TextUnformatted("DLSS temporal stability");
     mb_changed |= ImGui::SliderInt("Moving object current-color bias (%)", &g_mb_bias, 0, 100);
     ImGui::TextDisabled("Lower bias allows more temporal history; may increase ghosting.");
+    ImGui::Separator(); ImGui::TextUnformatted("Bleak London | scene LUT");
+    const char* bleak_names[]={"Weather","Morning","Midday","Evening","Night"};
+    const char* bleak_domains[]={"Direct RGB","Linear RGB (sRGB conversion)"};
+    mb_changed |= ImGui::Combo("Atmosphere",&g_bleak_p,bleak_names,5);
+    mb_changed |= ImGui::SliderInt("LUT intensity (%)",&g_bleak_i,0,100);
+    mb_changed |= ImGui::SliderInt("CA (pixels x100)",&g_bleak_c,0,300);
+    mb_changed |= ImGui::Combo("LUT input",&g_bleak_d,bleak_domains,2);
     if (mb_changed) {
         update_mb();
+        reshade::set_config_value(nullptr, "BleakLondon", "Preset", g_bleak_p);
+        reshade::set_config_value(nullptr, "BleakLondon", "Intensity", g_bleak_i);
+        reshade::set_config_value(nullptr, "BleakLondon", "CA", g_bleak_c);
+        reshade::set_config_value(nullptr, "BleakLondon", "Domain", g_bleak_d);
         reshade::set_config_value(nullptr, "SyndicateIntegrated", "MovingColorBias", g_mb_bias);
         reshade::set_config_value(nullptr, "SyndicateIntegrated", "Enabled", g_mb_enabled);
         reshade::set_config_value(nullptr, "SyndicateIntegrated", "Shutter", g_mb_shutter);
@@ -77,9 +88,15 @@ edit("loader.cpp", [
         reshade::get_config_value(nullptr, "SyndicateIntegrated", "CharacterNearDepth", g_mb_near);
         reshade::get_config_value(nullptr, "SyndicateIntegrated", "WorldDepthRejection", g_mb_world_depth);
         reshade::get_config_value(nullptr, "SyndicateIntegrated", "MovingColorBias", g_mb_bias);
+        reshade::get_config_value(nullptr, "BleakLondon", "Preset", g_bleak_p);
+        reshade::get_config_value(nullptr, "BleakLondon", "Intensity", g_bleak_i);
+        reshade::get_config_value(nullptr, "BleakLondon", "CA", g_bleak_c);
+        reshade::get_config_value(nullptr, "BleakLondon", "Domain", g_bleak_d);
         update_mb();
 #endif'''),
     ('extern "C" __declspec(dllexport) const char *NAME = "AC Syndicate DLSS";',
      'extern "C" __declspec(dllexport) const char *NAME = "AC Syndicate DLSS + Enhanced";')
 ])
 shutil.copyfile("syndicate-integrated/enhanced_mb.h", root / "enhanced_mb.h")
+
+shutil.copyfile("color-lab/bleak_london.h", root / "bleak_london.h")

@@ -1,5 +1,6 @@
 // Original enhancement to Gabarsolon's MIT-licensed acsyndicate.
 using Microsoft::WRL::ComPtr;
+#include "bleak_london.h"
 namespace vector_mb {
 std::atomic<int> enabled{1}, shutter{50}, tolerance{10}, debug{0}, motion_reject{50}, mask_mode{2}, mask_strength{100}, mask_near{15}, world_depth{0};
 std::atomic<unsigned> frames{0};
@@ -14,6 +15,7 @@ static void status(const char* s) {
  if(strcmp(last_status,s)!=0){last_status=s;log_line("Syndicate Enhanced: %s",s);}
 }
 static void reset(){
+ bleak::reset();
  output_srv.Reset();output_uav.Reset();output.Reset();constants.Reset();cs.Reset();device.Reset();
 }
 static bool prepare(const D3D11_TEXTURE2D_DESC& d){
@@ -40,8 +42,11 @@ static bool prepare(const D3D11_TEXTURE2D_DESC& d){
  return true;
 }
 static ID3D11Texture2D* apply(ID3D11DeviceContext* ctx,ID3D11Texture2D* scene,ID3D11ShaderResourceView** view,ID3D11ShaderResourceView* depth,ID3D11ShaderResourceView* marks,bool reset_frame){
- if((!enabled.load()||shutter.load()==0)&&debug.load()==0){status("disabled");return scene;}
+ const bool do_blur=debug.load()!=0||(enabled.load()&&shutter.load()>0);
+ const bool do_grade=debug.load()==0&&bleak::active();
+ if(!do_blur&&!do_grade){status("disabled");return scene;}
  if(reset_frame||g_cinematic_active.load()||g_map_open){status("skipping reset/cinematic/map");return scene;}
+ if(!do_blur&&do_grade)return bleak::compute(ctx,g_device,scene,view,g_dir+L"\\BleakLondon.rgba");
  if(!scene||!view||!*view||!g_motion||!depth){status("waiting for valid DLSS guides");return scene;}
  D3D11_TEXTURE2D_DESC sd{},md{},dd{};scene->GetDesc(&sd);g_motion->GetDesc(&md);
  D3D11_SHADER_RESOURCE_VIEW_DESC ds{};depth->GetDesc(&ds);
@@ -72,6 +77,6 @@ static ID3D11Texture2D* apply(ID3D11DeviceContext* ctx,ID3D11Texture2D* scene,ID
  ctx->Dispatch((sd.Width+7)/8,(sd.Height+7)/8,1);
  ctx->ClearState();
  *view=output_srv.Get();frames.fetch_add(1);status(marks?"post-NGX vector blur | native marks available":"post-NGX vector blur | marks missing (mask bypass)");
- return output.Get();
+ return do_grade?bleak::compute(ctx,g_device,output.Get(),view,g_dir+L"\\BleakLondon.rgba"):output.Get();
 }
 }

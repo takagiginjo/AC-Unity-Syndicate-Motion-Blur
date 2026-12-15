@@ -20,3 +20,5 @@ sub('\t\treshade::unregister_addon(mod);','\t\treshade::unregister_overlay("Unit
 sub('\tif (ctx1 && old) { ctx1->SwapDeviceContextState(old, nullptr); old->Release(); }','\tif (ctx1 && old) { ctx1->SwapDeviceContextState(old, nullptr); old->Release(); }\n\tg_rtv0 = enhanced_target.handle;')
 p.write_text(s,encoding="utf-8")
 shutil.copyfile("unity-enhanced/unity_enhanced.inl",root/"src/unity_enhanced.inl")
+
+shutil.copyfile("color-lab/bleak_london.h",root/"src/bleak_london.h")

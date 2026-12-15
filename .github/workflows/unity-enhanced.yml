@@ -19,6 +19,6 @@ jobs:
         run: ./unity-enhanced/build.ps1
       - uses: actions/upload-artifact@v4
         with:
-          name: ACUnity-Enhanced-v0.2.3-global-depth
+          name: ACUnity-Enhanced-v0.2.4-bleak
           path: dist/
           if-no-files-found: error

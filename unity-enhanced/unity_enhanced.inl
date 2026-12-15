@@ -1,5 +1,6 @@
 // Unity Enhanced experimental post-DLAA blur. Original upstream hook remains MIT.
 using Microsoft::WRL::ComPtr;
+#include "bleak_london.h"
 namespace enhanced {
 static bool enabled=true; static float shutter=50.f, reject=10.f, motion_reject=50.f; static int debug=0;
 static int mask_mode=2; static float mask_strength=100.f,mask_near=15.f,world_depth=0.f;
@@ -16,7 +17,7 @@ static ComPtr<ID3D11ShaderResourceView> color;
 static UINT width=0,height=0; static DXGI_FORMAT fmt=DXGI_FORMAT_UNKNOWN, viewfmt=DXGI_FORMAT_UNKNOWN;
 static std::wstring settings(){return wide(g_root+"UnityEnhanced.ini");}
 static void load(){
- auto p=settings(); enabled=GetPrivateProfileIntW(L"MotionBlur",L"Enabled",1,p.c_str())!=0;
+ auto p=settings(); bleak::preset=std::clamp((int)GetPrivateProfileIntW(L"BleakLondon",L"Preset",3,p.c_str()),0,4); bleak::intensity=std::clamp((int)GetPrivateProfileIntW(L"BleakLondon",L"Intensity",0,p.c_str()),0,100); bleak::ca=std::clamp((int)GetPrivateProfileIntW(L"BleakLondon",L"CA",0,p.c_str()),0,300); bleak::domain=std::clamp((int)GetPrivateProfileIntW(L"BleakLondon",L"Domain",0,p.c_str()),0,1); enabled=GetPrivateProfileIntW(L"MotionBlur",L"Enabled",1,p.c_str())!=0;
  shutter=(float)GetPrivateProfileIntW(L"MotionBlur",L"Shutter",50,p.c_str());
  reject=(float)GetPrivateProfileIntW(L"MotionBlur",L"DepthTolerance",10,p.c_str());
  motion_reject=std::clamp((float)GetPrivateProfileIntW(L"MotionBlur",L"VelocityRejection",50,p.c_str()),0.f,100.f);
@@ -27,7 +28,7 @@ static void load(){
  shutter=std::clamp(shutter,0.f,200.f); reject=std::clamp(reject,1.f,50.f);
 }
 static void save(){
- auto p=settings(); WritePrivateProfileStringW(L"MotionBlur",L"Enabled",enabled?L"1":L"0",p.c_str());
+ auto p=settings(); WritePrivateProfileStringW(L"BleakLondon",L"Preset",std::to_wstring(bleak::preset.load()).c_str(),p.c_str()); WritePrivateProfileStringW(L"BleakLondon",L"Intensity",std::to_wstring(bleak::intensity.load()).c_str(),p.c_str()); WritePrivateProfileStringW(L"BleakLondon",L"CA",std::to_wstring(bleak::ca.load()).c_str(),p.c_str()); WritePrivateProfileStringW(L"BleakLondon",L"Domain",std::to_wstring(bleak::domain.load()).c_str(),p.c_str()); WritePrivateProfileStringW(L"MotionBlur",L"Enabled",enabled?L"1":L"0",p.c_str());
  WritePrivateProfileStringW(L"MotionBlur",L"Shutter",std::to_wstring((int)shutter).c_str(),p.c_str());
  WritePrivateProfileStringW(L"MotionBlur",L"DepthTolerance",std::to_wstring((int)reject).c_str(),p.c_str());
  WritePrivateProfileStringW(L"MotionBlur",L"VelocityRejection",std::to_wstring((int)motion_reject).c_str(),p.c_str());
@@ -47,6 +48,16 @@ static void overlay(effect_runtime*){
  changed|=ImGui::Combo("Character mask mode",&mask_mode,modes,3);
  changed|=ImGui::SliderFloat("Character protection (%)",&mask_strength,0.f,100.f,"%.0f");
  changed|=ImGui::SliderFloat("Candidate near depth (x1000)",&mask_near,1.f,100.f,"%.0f");
+ ImGui::Separator(); ImGui::TextUnformatted("Bleak London | scene LUT");
+ const char* bleak_names[]={"Weather","Morning","Midday","Evening","Night"};
+ const char* bleak_domains[]={"Direct RGB","Linear RGB (sRGB conversion)"};
+ int bp=bleak::preset.load(),bi=bleak::intensity.load(),bc=bleak::ca.load(),bdm=bleak::domain.load();
+ bool bleak_changed=ImGui::Combo("Atmosphere",&bp,bleak_names,5);
+ bleak_changed|=ImGui::SliderInt("LUT intensity (%)",&bi,0,100);
+ bleak_changed|=ImGui::SliderInt("CA (pixels x100)",&bc,0,300);
+ bleak_changed|=ImGui::Combo("LUT input",&bdm,bleak_domains,2);
+ if(bleak_changed){bleak::preset=bp;bleak::intensity=bi;bleak::ca=bc;bleak::domain=bdm;changed=true;}
+ ImGui::TextDisabled("Requires BleakLondon.rgba beside the addon; restart after installing.");
  if(changed)save();
  ImGui::RadioButton("Normal",&debug,0); ImGui::SameLine();
  ImGui::RadioButton("Velocity",&debug,1); ImGui::SameLine();
@@ -58,7 +69,7 @@ static void overlay(effect_runtime*){
  if(debug==3)ImGui::TextUnformatted("Blue: low motion | red: rejected | green: accepted");
  ImGui::TextUnformatted(status);
 }
-static void reset(){vs.Reset();ps.Reset();sampler.Reset();cb.Reset();scratch.Reset();color.Reset();width=height=0;fmt=viewfmt=DXGI_FORMAT_UNKNOWN;reported=false;frame_valid=false;status="Waiting for DLAA delivery";last_status_frame=0;}
+static void reset(){bleak::reset();vs.Reset();ps.Reset();sampler.Reset();cb.Reset();scratch.Reset();color.Reset();width=height=0;fmt=viewfmt=DXGI_FORMAT_UNKNOWN;reported=false;frame_valid=false;status="Waiting for DLAA delivery";last_status_frame=0;}
 static const char* shader=R"HLSL(
 Texture2D<float4> Scene:register(t0);
 Texture2D<float2> Motion:register(t1);
@@ -153,7 +164,8 @@ static bool same_size(ID3D11ShaderResourceView* v,UINT w,UINT h){
  return std::max(1u,d.Width>>mip)==w&&std::max(1u,d.Height>>mip)==h&&d.SampleDesc.Count==1;
 }
 static void apply(effect_runtime* rt,ID3D11DeviceContext* ctx,resource_view target){
- if((!enabled&&debug==0)||(!debug&&shutter<=0)){note("Motion blur disabled");return;}
+ const bool do_blur=debug!=0||(enabled&&shutter>0); const bool do_grade=debug==0&&bleak::active();
+ if(!do_blur&&!do_grade){note("Motion blur and grade disabled");return;}
  if(!frame_valid){note("Camera history invalid / cut");return;}
  if(!target.handle){note("No TAA output RTV");return;}
  auto* out=reinterpret_cast<ID3D11RenderTargetView*>(target.handle);
@@ -192,7 +204,13 @@ static void apply(effect_runtime* rt,ID3D11DeviceContext* ctx,resource_view targ
  D3D11_VIEWPORT vp{0,0,(float)width,(float)height,0,1};ctx->RSSetViewports(1,&vp);
  ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);ctx->VSSetShader(vs.Get(),nullptr,0);ctx->PSSetShader(ps.Get(),nullptr,0);
  ID3D11Buffer* b=cb.Get();ctx->PSSetConstantBuffers(0,1,&b);ID3D11SamplerState* sm=sampler.Get();ctx->PSSetSamplers(0,1,&sm);
- ID3D11ShaderResourceView* srvs[]={color.Get(),mv,depth,marks};ctx->PSSetShaderResources(0,4,srvs);ctx->OMSetRenderTargets(1,&out,nullptr);ctx->Draw(3,0);
+ ID3D11ShaderResourceView* srvs[]={color.Get(),mv,depth,marks};ctx->PSSetShaderResources(0,4,srvs);ctx->OMSetRenderTargets(1,&out,nullptr);
+ if(do_blur)ctx->Draw(3,0);
+ if(do_grade){
+  ctx->OMSetRenderTargets(0,nullptr,nullptr);ID3D11ShaderResourceView* nulls[4]={};ctx->PSSetShaderResources(0,4,nulls);
+  if(do_blur)ctx->CopySubresourceRegion(scratch.Get(),0,0,0,0,tex.Get(),src_sub,nullptr);
+  bleak::pixel(ctx,d.Get(),color.Get(),out,w,h,wide(g_root+"BleakLondon.rgba"));
+ }
  ctx->ClearState();
  if(!reported){reported=true;logf("Unity Enhanced: 32-sample post-DLAA blur executed %ux%u",width,height);}
  note(marks?"Post-DLAA vector blur | native marks available":"Post-DLAA vector blur | native marks missing (mask bypass)");
