@@ -11,6 +11,9 @@ def edit(name, replacements):
     p.write_text(s, encoding="utf-8")
 edit("core.cpp", [
     ('#include <shared_mutex>', '#include <shared_mutex>\n#include <wrl/client.h>\n#include "enhanced_mb_bytecode.h"'),
+    ('float g_bias_strength = 1.0f;', 'float g_bias_strength = 1.0f;\nstd::atomic<int> g_enhanced_bias{100};'),
+    ('float correction[4] = { g_jitter[0][0], g_jitter[0][1], g_bias_strength, 0 };', 'const float requested_bias = g_enhanced_bias.load(std::memory_order_relaxed) * .01f;\n\tif (g_bias_strength != requested_bias) { g_bias_strength = requested_bias; g_feature_needs_reset = true; log_line("Enhanced moving color bias %.2f", g_bias_strength); }\n\tfloat correction[4] = { g_jitter[0][0], g_jitter[0][1], g_bias_strength, 0 };'),
+    ('g_sign = host->sign;', 'if (g_sign != host->sign) { g_sign = host->sign; g_feature_needs_reset = true; }'),
     ('// Motion vectors, DLSS and sharpening, from the colour texture at render size to',
      '#include "enhanced_mb.h"\n\n// Motion vectors, DLSS and sharpening, from the colour texture at render size to'),
     ('\tID3D11Resource *depth = nullptr;\n\t{\n\t\tconst std::lock_guard<std::mutex> lock(g_depth_mutex);\n\t\tg_depth_srv->GetResource(&depth);\n\t}\n\tbool done = false;',
@@ -19,14 +22,14 @@ edit("core.cpp", [
      '\t\tcontext->CSSetShaderResources(0, 1, &g_depth_srv);\n\t\tif (enhanced_depth.Get() != g_depth_srv) enhanced_depth.Reset();\n\t\tenhanced_marks = g_marks;\n\t}\n\t{\n\t\tID3D11UnorderedAccessView *const outputs[2]'),
     ('\t\t*view = g_output_srv;\n\t\treturn g_output;', '\t\t*view = g_output_srv;\n\t\treturn vector_mb::apply(context, g_output, view, enhanced_depth.Get(), enhanced_marks.Get(), eval.InReset != 0);'),
     ('\t*view = g_sharp_srv;\n\treturn g_sharp;', '\t*view = g_sharp_srv;\n\treturn vector_mb::apply(context, g_sharp, view, enhanced_depth.Get(), enhanced_marks.Get(), eval.InReset != 0);'),
-    ('CORE_EXPORT void core_set_hotkeys(bool enabled)', 'CORE_EXPORT void core_set_vector_mb(int enabled, int shutter, int tolerance, int debug, int velocity_rejection, int mode, int strength, int near_depth, int world_depth) {\n\tvector_mb::enabled.store(enabled != 0);\n\tvector_mb::shutter.store(shutter < 0 ? 0 : shutter > 200 ? 200 : shutter);\n\tvector_mb::tolerance.store(tolerance < 1 ? 1 : tolerance > 50 ? 50 : tolerance);\n\tvector_mb::debug.store(debug < 0 || debug > 5 ? 0 : debug);\n\tvector_mb::motion_reject.store(velocity_rejection < 0 ? 0 : velocity_rejection > 100 ? 100 : velocity_rejection);\n\tvector_mb::mask_mode.store(mode < 0 || mode > 2 ? 0 : mode);\n\tvector_mb::mask_strength.store(strength < 0 ? 0 : strength > 100 ? 100 : strength);\n\tvector_mb::mask_near.store(near_depth < 1 ? 1 : near_depth > 100 ? 100 : near_depth);\n\tvector_mb::world_depth.store(world_depth < 0 ? 0 : world_depth > 100 ? 100 : world_depth);\n}\nCORE_EXPORT unsigned core_vector_mb_frames() { return vector_mb::frames.load(); }\n\nCORE_EXPORT void core_set_hotkeys(bool enabled)'),
+    ('CORE_EXPORT void core_set_hotkeys(bool enabled)', 'CORE_EXPORT void core_set_vector_mb(int enabled, int shutter, int tolerance, int debug, int velocity_rejection, int mode, int strength, int near_depth, int world_depth) {\n\tvector_mb::enabled.store(enabled != 0);\n\tvector_mb::shutter.store(shutter < 0 ? 0 : shutter > 200 ? 200 : shutter);\n\tvector_mb::tolerance.store(tolerance < 1 ? 1 : tolerance > 50 ? 50 : tolerance);\n\tvector_mb::debug.store(debug < 0 || debug > 5 ? 0 : debug);\n\tvector_mb::motion_reject.store(velocity_rejection < 0 ? 0 : velocity_rejection > 100 ? 100 : velocity_rejection);\n\tvector_mb::mask_mode.store(mode < 0 || mode > 2 ? 0 : mode);\n\tvector_mb::mask_strength.store(strength < 0 ? 0 : strength > 100 ? 100 : strength);\n\tvector_mb::mask_near.store(near_depth < 1 ? 1 : near_depth > 100 ? 100 : near_depth);\n\tvector_mb::world_depth.store(world_depth < 0 ? 0 : world_depth > 100 ? 100 : world_depth);\n}\nCORE_EXPORT void core_set_enhanced_bias(int value) { g_enhanced_bias.store(value < 0 ? 0 : value > 100 ? 100 : value); }\nCORE_EXPORT unsigned core_vector_mb_frames() { return vector_mb::frames.load(); }\n\nCORE_EXPORT void core_set_hotkeys(bool enabled)'),
     ('\tstop_character_motion();\n\tstop_video_vsr();','\tstop_character_motion();\n\tstop_video_vsr();\n\tvector_mb::reset();')
 ])
 edit("host.h", [
-    ('extern "C" bool core_has_video_vsr();','extern "C" bool core_has_video_vsr();\nextern "C" void core_set_vector_mb(int,int,int,int,int,int,int,int,int);\nextern "C" unsigned core_vector_mb_frames();')
+    ('extern "C" bool core_has_video_vsr();','extern "C" bool core_has_video_vsr();\nextern "C" void core_set_vector_mb(int,int,int,int,int,int,int,int,int);\nextern "C" void core_set_enhanced_bias(int);\nextern "C" unsigned core_vector_mb_frames();')
 ])
 edit("loader.cpp", [
-    ('bool g_hotkeys_enabled = true;', 'bool g_hotkeys_enabled = true;\n#ifdef ACS_SINGLE\nbool g_mb_enabled = true;\nint g_mb_shutter = 50, g_mb_depth = 10, g_mb_debug = 0, g_mb_velocity = 50, g_mb_mask=2, g_mb_protection=100, g_mb_near=15, g_mb_world_depth=0;\nvoid update_mb() { core_set_vector_mb(g_mb_enabled, g_mb_shutter, g_mb_depth, g_mb_debug, g_mb_velocity,g_mb_mask,g_mb_protection,g_mb_near,g_mb_world_depth); }\n#endif'),
+    ('bool g_hotkeys_enabled = true;', 'bool g_hotkeys_enabled = true;\n#ifdef ACS_SINGLE\nbool g_mb_enabled = true;\nint g_mb_shutter = 50, g_mb_depth = 10, g_mb_debug = 0, g_mb_velocity = 50, g_mb_mask=2, g_mb_protection=100, g_mb_near=15, g_mb_world_depth=0;\nint g_mb_bias=100;\nvoid update_mb() { core_set_enhanced_bias(g_mb_bias); core_set_vector_mb(g_mb_enabled, g_mb_shutter, g_mb_depth, g_mb_debug, g_mb_velocity,g_mb_mask,g_mb_protection,g_mb_near,g_mb_world_depth); }\n#endif'),
     ('\tif (ImGui::Checkbox("Enable hotkeys", &g_hotkeys_enabled))',
      '''#ifdef ACS_SINGLE
     ImGui::Separator();
@@ -44,8 +47,12 @@ edit("loader.cpp", [
     const char *mb_modes[] = {"Normal", "Velocity", "Depth", "Rejection coverage","Character mask","Native moving marks"};
     mb_changed |= ImGui::Combo("Blur diagnostic", &g_mb_debug, mb_modes, 6);
     if (g_mb_debug == 3) ImGui::TextUnformatted("Blue: low motion | red: rejected | green: accepted");
+    ImGui::Separator(); ImGui::TextUnformatted("DLSS temporal stability");
+    mb_changed |= ImGui::SliderInt("Moving object current-color bias (%)", &g_mb_bias, 0, 100);
+    ImGui::TextDisabled("Lower bias allows more temporal history; may increase ghosting.");
     if (mb_changed) {
         update_mb();
+        reshade::set_config_value(nullptr, "SyndicateIntegrated", "MovingColorBias", g_mb_bias);
         reshade::set_config_value(nullptr, "SyndicateIntegrated", "Enabled", g_mb_enabled);
         reshade::set_config_value(nullptr, "SyndicateIntegrated", "Shutter", g_mb_shutter);
         reshade::set_config_value(nullptr, "SyndicateIntegrated", "DepthTolerance", g_mb_depth);
@@ -69,6 +76,7 @@ edit("loader.cpp", [
         reshade::get_config_value(nullptr, "SyndicateIntegrated", "CharacterProtection", g_mb_protection);
         reshade::get_config_value(nullptr, "SyndicateIntegrated", "CharacterNearDepth", g_mb_near);
         reshade::get_config_value(nullptr, "SyndicateIntegrated", "WorldDepthRejection", g_mb_world_depth);
+        reshade::get_config_value(nullptr, "SyndicateIntegrated", "MovingColorBias", g_mb_bias);
         update_mb();
 #endif'''),
     ('extern "C" __declspec(dllexport) const char *NAME = "AC Syndicate DLSS";',
