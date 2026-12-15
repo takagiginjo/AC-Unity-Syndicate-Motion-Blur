@@ -1,8 +1,8 @@
 // Unity Enhanced experimental post-DLAA blur. Original upstream hook remains MIT.
 using Microsoft::WRL::ComPtr;
 namespace enhanced {
-static bool enabled=true; static float shutter=50.f, reject=10.f, near_fade=35.f; static int debug=0;
-static float reprojection[16]={};
+static bool enabled=true; static float shutter=50.f, reject=10.f, motion_reject=50.f; static int debug=0;
+static int mask_mode=2; static float mask_strength=100.f,mask_near=15.f;
 static bool frame_valid=false, reported=false;
 static const char* status="Waiting for DLAA delivery";
 static unsigned last_status_frame=0;
@@ -19,90 +19,108 @@ static void load(){
  auto p=settings(); enabled=GetPrivateProfileIntW(L"MotionBlur",L"Enabled",1,p.c_str())!=0;
  shutter=(float)GetPrivateProfileIntW(L"MotionBlur",L"Shutter",50,p.c_str());
  reject=(float)GetPrivateProfileIntW(L"MotionBlur",L"DepthTolerance",10,p.c_str());
- near_fade=std::clamp((float)GetPrivateProfileIntW(L"MotionBlur",L"NearDepthFade",35,p.c_str()),1.f,200.f);
+ motion_reject=std::clamp((float)GetPrivateProfileIntW(L"MotionBlur",L"VelocityRejection",50,p.c_str()),0.f,100.f);
+ mask_mode=std::clamp((int)GetPrivateProfileIntW(L"MotionBlur",L"CharacterMaskMode",2,p.c_str()),0,2);
+ mask_strength=std::clamp((float)GetPrivateProfileIntW(L"MotionBlur",L"CharacterProtection",100,p.c_str()),0.f,100.f);
+ mask_near=std::clamp((float)GetPrivateProfileIntW(L"MotionBlur",L"CharacterNearDepth",15,p.c_str()),1.f,100.f);
  shutter=std::clamp(shutter,0.f,200.f); reject=std::clamp(reject,1.f,50.f);
 }
 static void save(){
  auto p=settings(); WritePrivateProfileStringW(L"MotionBlur",L"Enabled",enabled?L"1":L"0",p.c_str());
  WritePrivateProfileStringW(L"MotionBlur",L"Shutter",std::to_wstring((int)shutter).c_str(),p.c_str());
  WritePrivateProfileStringW(L"MotionBlur",L"DepthTolerance",std::to_wstring((int)reject).c_str(),p.c_str());
- WritePrivateProfileStringW(L"MotionBlur",L"NearDepthFade",std::to_wstring((int)near_fade).c_str(),p.c_str());
+ WritePrivateProfileStringW(L"MotionBlur",L"VelocityRejection",std::to_wstring((int)motion_reject).c_str(),p.c_str());
+ WritePrivateProfileStringW(L"MotionBlur",L"CharacterMaskMode",std::to_wstring(mask_mode).c_str(),p.c_str());
+ WritePrivateProfileStringW(L"MotionBlur",L"CharacterProtection",std::to_wstring((int)mask_strength).c_str(),p.c_str());
+ WritePrivateProfileStringW(L"MotionBlur",L"CharacterNearDepth",std::to_wstring((int)mask_near).c_str(),p.c_str());
 }
 static void overlay(effect_runtime*){
- bool changed=ImGui::Checkbox("Classic Camera Motion Blur",&enabled);
+ bool changed=ImGui::Checkbox("Vector Motion Blur",&enabled);
  changed|=ImGui::SliderFloat("Shutter speed (%)",&shutter,0.f,200.f,"%.0f");
  changed|=ImGui::SliderFloat("Depth tolerance (%)",&reject,1.f,50.f,"%.0f");
- changed|=ImGui::SliderFloat("Near-depth cutoff (x1000)",&near_fade,1.f,200.f,"%.0f");
- ImGui::TextUnformatted("Lower cutoff = stronger / wider foreground protection.");
+ changed|=ImGui::SliderFloat("Velocity rejection (%)",&motion_reject,0.f,100.f,"%.0f");
+ const char* modes[]={"Off","All native moving marks","Near player candidate"};
+ changed|=ImGui::Combo("Character mask mode",&mask_mode,modes,3);
+ changed|=ImGui::SliderFloat("Character protection (%)",&mask_strength,0.f,100.f,"%.0f");
+ changed|=ImGui::SliderFloat("Candidate near depth (x1000)",&mask_near,1.f,100.f,"%.0f");
  if(changed)save();
  ImGui::RadioButton("Normal",&debug,0); ImGui::SameLine();
- ImGui::RadioButton("Camera motion",&debug,1); ImGui::SameLine();
- ImGui::RadioButton("Depth fade",&debug,2);
+ ImGui::RadioButton("Velocity",&debug,1); ImGui::SameLine();
+ ImGui::RadioButton("Depth",&debug,2);
  ImGui::RadioButton("Rejection coverage",&debug,3);
- ImGui::TextUnformatted("32 samples | Classic camera + depth fade | Post-DLAA");
+ ImGui::RadioButton("Character mask",&debug,4); ImGui::SameLine(); ImGui::RadioButton("Native moving marks",&debug,5);
+ ImGui::TextUnformatted("32 samples | Post-DLAA | Character mask experiment");
+ ImGui::TextUnformatted("White = protected candidate; raw marks are not player IDs.");
  if(debug==3)ImGui::TextUnformatted("Blue: low motion | red: rejected | green: accepted");
  ImGui::TextUnformatted(status);
 }
 static void reset(){vs.Reset();ps.Reset();sampler.Reset();cb.Reset();scratch.Reset();color.Reset();width=height=0;fmt=viewfmt=DXGI_FORMAT_UNKNOWN;reported=false;frame_valid=false;status="Waiting for DLAA delivery";last_status_frame=0;}
 static const char* shader=R"HLSL(
 Texture2D<float4> Scene:register(t0);
+Texture2D<float2> Motion:register(t1);
 Texture2D<float> Depth:register(t2);
 SamplerState LinearClamp:register(s0);
-cbuffer Params:register(b0){float2 Size;float Shutter;float Tolerance;float Debug;float NearCut;float2 Pad;float4 M[4];}
+cbuffer Params:register(b0){float2 Size;float Shutter;float Tolerance;float Debug;float VelocityRejection;float MaskMode;float MaskStrength;float NearCut;float MaskAvailable;float MarkThreshold;float Pad;}
 struct V{float4 pos:SV_Position;float2 uv:TEXCOORD0;};
 V VS(uint id:SV_VertexID){V o;float2 p=float2((id<<1)&2,id&2);o.uv=p;o.pos=float4(p*float2(2,-2)+float2(-1,1),0,1);return o;}
+int2 coord(float2 uv){return clamp(int2(uv*Size),int2(0,0),int2(Size)-1);}
+bool finite2(float2 v){return all(isfinite(v));}
 
-float depthFade(float z,float nearCut){
- // Both guides use reverse-Z device depth. Larger depth means nearer geometry.
- return 1-smoothstep(nearCut*.25,nearCut,z);
+
+Texture2D<float4> Marks:register(t3);
+// Native moving-geometry alpha is not a player ID. Candidate mode selects
+// the near, central subset of actual marked geometry, not a screen rectangle.
+float rawMark(int2 p){return step(MarkThreshold,Marks.Load(int3(p,0)).a);}
+float characterMask(int2 p,float2 uv,float z){
+ [branch] if(MaskMode<.5||MaskAvailable<.5||!isfinite(z))return 0;
+ float marked=rawMark(p);
+ if(MaskMode<1.5)return marked;
+ float nearWeight=smoothstep(NearCut*.5,NearCut,z);
+ float radius=length((uv-float2(.5,.60))/float2(.42,.65));
+ return marked*nearWeight*(1-smoothstep(.75,1.0,radius));
 }
-float depthWeight(float a,float b,float tolerance,float nearCut){
- if(!isfinite(b)||b<0||b>1)return 0;
- float gap=abs(a-b)/max(max(abs(a),abs(b)),1e-6);
- float similar=1-smoothstep(tolerance*.5,tolerance,gap);
- // Far scenery can blur continuously; reject nearer foreground crossing into it.
- float foreground=saturate((depthFade(a,nearCut)-depthFade(b,nearCut))*2);
- return similar*(1-foreground);
-}
-float3 gather(float2 uv,float2 travel,float z,float2 outputSize,uint2 depthSize,float tolerance,float nearCut,float3 center,out float coverage){
- float3 sum=0;float total=0,possible=0;
- [loop]for(int k=0;k<32;k++){
-  float t=(k+.5)/32.0-.5;
-  float2 q=uv+travel*t/outputSize;
-  if(any(q<0)||any(q>=1))continue;
-  float kernel=1-.25*abs(t)*2;possible+=kernel;
-  float d=Depth.Load(int3(clamp(int2(q*depthSize),0,int2(depthSize)-1),0));
-  float w=depthWeight(z,d,tolerance,nearCut)*kernel;
-  if(w<=.001)continue;
-  // Smooth colour sampling for continuous surfaces, point sampling near
-  // foreground silhouettes to avoid mixing the protected character with scenery.
-  float3 c;
-  if(depthFade(d,nearCut)<.95)c=Scene.Load(int3(clamp(int2(q*outputSize),0,int2(outputSize)-1),0)).rgb;
-  else c=Scene.SampleLevel(LinearClamp,q,0).rgb;
-  sum+=c*w;total+=w;
- }
- coverage=saturate(total/max(possible,.001));
- return total>1e-5?lerp(center,sum/total,smoothstep(.04,.30,coverage)):center;
+
+// Shared Unity/Syndicate rejection. Same-direction animated motion can differ
+// in magnitude without being a different surface. Never bypass the depth gate.
+float mb_weight(float z,float d,float2 v,float2 m,float tol,float rejection){
+ float dd=abs(z-d)/max(max(abs(z),abs(d)),1e-5);
+ float dw=1-smoothstep(tol*.55,tol,dd);
+ float a=length(v),b=length(m);
+ float cosine=dot(v,m)/max(a*b,1e-4);
+ float direction=1-smoothstep(-.15,.75,cosine);
+ float mag=abs(a-b)/max(max(a,b),1.0);
+ float magnitude=smoothstep(.55,.98,mag);
+ float stationary=1-smoothstep(.35,1.5,b);
+ float conflict=max(direction*.85,max(magnitude*.6,stationary*.85));
+ float vw=1-saturate(rejection)*conflict;
+ return dw*dw*vw;
 }
 
 float4 PS(V i):SV_Target{
- float2 uv=i.pos.xy/Size;int2 p=int2(i.pos.xy);
- float4 orig=Scene.Load(int3(p,0));float z=Depth.Load(int3(p,0));
- if(!isfinite(z)||z<0||z>1)return orig;
- float fade=depthFade(z,NearCut);
- if(Debug>1.5&&Debug<2.5)return float4(fade.xxx,1);
- float4 clip=float4(uv*float2(2,-2)+float2(-1,1),z,1);
- float4 prev=float4(dot(M[0],clip),dot(M[1],clip),dot(M[2],clip),dot(M[3],clip));
- if(!all(isfinite(prev))||prev.w<=1e-6)return orig;
- float2 motion=(prev.xy/prev.w*float2(.5,-.5)+.5-uv)*Size;
- if(!all(isfinite(motion)))return orig;
- if(Debug>.5&&Debug<1.5)return float4(saturate(.5+motion/64),saturate(length(motion)/32),1);
- float2 travel=motion*(Shutter/100);
- travel*=min(1,96.0*Size.y/1080/max(length(travel),.001))*fade;
- if(length(travel)<.35||Shutter<=0)return Debug>2.5?float4(0,0,1,1):orig;
- float coverage;float3 result=gather(uv,travel,z,Size,uint2(Size),Tolerance,NearCut,orig.rgb,coverage);
- if(Debug>2.5)return float4(1-coverage,coverage,0,1);
- return float4(result,orig.a);
+ float2 uv=i.pos.xy/Size;int2 p=coord(uv);
+ float4 orig=Scene.Load(int3(p,0));float2 v=Motion.Load(int3(p,0));float z=Depth.Load(int3(p,0));
+ if(!finite2(v)||!isfinite(z))return orig;
+ float cm=characterMask(p,uv,z);
+ if(Debug>4.5)return float4((MaskAvailable>.5?rawMark(p):0).xxx,1);
+ if(Debug>3.5)return float4(cm.xxx,1);
+ float protect=cm*MaskStrength;
+ if(Debug<.5&&protect>=.999)return orig;
+ if(Debug>1.5&&Debug<2.5)return float4(saturate(log2(1+max(0,z)*1000)/10).xxx,1);
+ if(Debug>0.5&&Debug<1.5)return float4(saturate(0.5+v/64),saturate(length(v)/32),1);
+ float speed=length(v);if(speed<0.75||Shutter<=0)return Debug>2.5?float4(0,0,1,1):orig;
+ float2 delta=v*(Shutter/100);delta*=min(1.0,96.0/max(length(delta),0.001));delta/=Size;
+ float4 sum=orig;float weight=1;
+ [loop]for(int k=0;k<32;k++){
+  float t=(k+0.5)/32.0-0.5;float2 q=uv+delta*t;
+  if(any(q<0)||any(q>=1))continue;
+  int2 qp=coord(q);float d=Depth.Load(int3(qp,0));float2 m=Motion.Load(int3(qp,0));
+  if(!isfinite(d)||!finite2(m))continue;
+  float w=mb_weight(z,d,v,m,Tolerance,VelocityRejection);
+  [branch] if(MaskMode>.5&&MaskAvailable>.5&&MaskStrength>0)w*=1-MaskStrength*saturate(abs(cm-characterMask(qp,q,d)));
+  sum+=Scene.Load(int3(qp,0))*w;weight+=w;
+ }
+ if(Debug>2.5){float coverage=saturate((weight-1)/32);return float4(1-coverage,coverage,0,1);}
+ return float4(lerp((sum/weight).rgb,orig.rgb,protect),orig.a);
 }
 )HLSL";
 static bool init(ID3D11Device* d){
@@ -115,7 +133,7 @@ static bool init(ID3D11Device* d){
  if(FAILED(d->CreateVertexShader(vb->GetBufferPointer(),vb->GetBufferSize(),nullptr,vs.ReleaseAndGetAddressOf()))||
     FAILED(d->CreatePixelShader(pb->GetBufferPointer(),pb->GetBufferSize(),nullptr,ps.ReleaseAndGetAddressOf())))return false;
  D3D11_SAMPLER_DESC sd{};sd.Filter=D3D11_FILTER_MIN_MAG_MIP_LINEAR;sd.AddressU=sd.AddressV=sd.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;sd.ComparisonFunc=D3D11_COMPARISON_NEVER;sd.MaxLOD=D3D11_FLOAT32_MAX;
- D3D11_BUFFER_DESC bd{};bd.ByteWidth=96;bd.Usage=D3D11_USAGE_DEFAULT;bd.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
+ D3D11_BUFFER_DESC bd{};bd.ByteWidth=48;bd.Usage=D3D11_USAGE_DEFAULT;bd.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
  return SUCCEEDED(d->CreateSamplerState(&sd,sampler.ReleaseAndGetAddressOf()))&&SUCCEEDED(d->CreateBuffer(&bd,nullptr,cb.ReleaseAndGetAddressOf()));
 }
 static ID3D11ShaderResourceView* binding(effect_runtime* rt,const char* name){
@@ -144,12 +162,15 @@ static void apply(effect_runtime* rt,ID3D11DeviceContext* ctx,resource_view targ
  if(td.SampleDesc.Count!=1||mip>=td.MipLevels||slice>=td.ArraySize){note("Unsupported TAA target subresource");return;}
  const UINT w=std::max(1u,td.Width>>mip),h=std::max(1u,td.Height>>mip);
  const UINT src_sub=D3D11CalcSubresource(mip,slice,td.MipLevels);
- auto* depth=binding(rt,"DLSS5_Depth");
- if(!depth){note("DLAA depth SRV missing");return;}
- if(!same_size(depth,w,h)){
+ auto* mv=binding(rt,"DLSS5_MV");auto* depth=binding(rt,"DLSS5_Depth");
+ if(!mv||!depth){note("DLAA guide SRV missing");return;}
+ if(!same_size(mv,w,h)||!same_size(depth,w,h)){
   if(strcmp(status,"DLAA guide size/view mismatch")!=0)logf("Enhanced target %ux%u mip %u slice %u format %u view %u runtime %ux%u",w,h,mip,slice,(unsigned)td.Format,(unsigned)rd.ViewDimension,g_width,g_height);
   note("DLAA guide size/view mismatch");return;
  }
+ ID3D11ShaderResourceView* marks=nullptr;
+ const uint64_t mr=g_motion_res.load();
+ if(mr&&mr==g_bound_motion){auto rv=motion_view(rt->get_device(),mr);marks=reinterpret_cast<ID3D11ShaderResourceView*>(rv.handle);if(!same_size(marks,w,h))marks=nullptr;}
  ComPtr<ID3D11Device> d;ctx->GetDevice(&d);if(!init(d.Get())){note("Blur shader/state initialization failed");return;}
  if(!scratch||!color||width!=w||height!=h||fmt!=td.Format||viewfmt!=rd.Format){
   scratch.Reset();color.Reset();D3D11_TEXTURE2D_DESC s{};s.Width=w;s.Height=h;s.MipLevels=1;s.ArraySize=1;s.Format=td.Format;s.SampleDesc.Count=1;s.Usage=D3D11_USAGE_DEFAULT;s.BindFlags=D3D11_BIND_SHADER_RESOURCE;
@@ -163,13 +184,13 @@ static void apply(effect_runtime* rt,ID3D11DeviceContext* ctx,resource_view targ
  }
  // The caller has swapped to an isolated D3D11 context state.
  ctx->ClearState();ctx->CopySubresourceRegion(scratch.Get(),0,0,0,0,tex.Get(),src_sub,nullptr);
- float p[24]={(float)width,(float)height,shutter,reject/100.f,(float)debug,near_fade*.001f,0,0};memcpy(p+8,reprojection,sizeof(reprojection));ctx->UpdateSubresource(cb.Get(),0,nullptr,p,0,0);
+ float p[12]={(float)width,(float)height,shutter,reject/100.f,(float)debug,motion_reject/100.f,float(mask_mode),mask_strength/100.f,mask_near*.001f,marks?1.f:0.f,.25f,0};ctx->UpdateSubresource(cb.Get(),0,nullptr,p,0,0);
  D3D11_VIEWPORT vp{0,0,(float)width,(float)height,0,1};ctx->RSSetViewports(1,&vp);
  ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);ctx->VSSetShader(vs.Get(),nullptr,0);ctx->PSSetShader(ps.Get(),nullptr,0);
  ID3D11Buffer* b=cb.Get();ctx->PSSetConstantBuffers(0,1,&b);ID3D11SamplerState* sm=sampler.Get();ctx->PSSetSamplers(0,1,&sm);
- ID3D11ShaderResourceView* srvs[]={color.Get(),nullptr,depth};ctx->PSSetShaderResources(0,3,srvs);ctx->OMSetRenderTargets(1,&out,nullptr);ctx->Draw(3,0);
+ ID3D11ShaderResourceView* srvs[]={color.Get(),mv,depth,marks};ctx->PSSetShaderResources(0,4,srvs);ctx->OMSetRenderTargets(1,&out,nullptr);ctx->Draw(3,0);
  ctx->ClearState();
- if(!reported){reported=true;logf("Unity Enhanced: 32-sample classic depth-faded post-DLAA blur executed %ux%u",width,height);}
- note("Post-DLAA blur pass active");
+ if(!reported){reported=true;logf("Unity Enhanced: 32-sample post-DLAA blur executed %ux%u",width,height);}
+ note(marks?"Post-DLAA vector blur | native marks available":"Post-DLAA vector blur | native marks missing (mask bypass)");
 }
 }

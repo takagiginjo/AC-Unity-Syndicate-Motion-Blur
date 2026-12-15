@@ -48,7 +48,7 @@ jobs:
           Copy-Item syndicate-integrated/README.md dist/README.md
       - uses: actions/upload-artifact@v4
         with:
-          name: ACS-Integrated-v0.3.0-classic
+          name: ACS-Integrated-VectorMB-v0.3.1-character
           path: |
             dist/acsdlss.addon64
             dist/UPSTREAM-LICENSE.txt
