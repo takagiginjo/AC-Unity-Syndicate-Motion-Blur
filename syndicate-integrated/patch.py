@@ -19,14 +19,14 @@ edit("core.cpp", [
      '\t\tcontext->CSSetShaderResources(0, 1, &g_depth_srv);\n\t\tif (enhanced_depth.Get() != g_depth_srv) enhanced_depth.Reset();\n\t\tenhanced_marks = g_marks;\n\t}\n\t{\n\t\tID3D11UnorderedAccessView *const outputs[2]'),
     ('\t\t*view = g_output_srv;\n\t\treturn g_output;', '\t\t*view = g_output_srv;\n\t\treturn vector_mb::apply(context, g_output, view, enhanced_depth.Get(), enhanced_marks.Get(), eval.InReset != 0);'),
     ('\t*view = g_sharp_srv;\n\treturn g_sharp;', '\t*view = g_sharp_srv;\n\treturn vector_mb::apply(context, g_sharp, view, enhanced_depth.Get(), enhanced_marks.Get(), eval.InReset != 0);'),
-    ('CORE_EXPORT void core_set_hotkeys(bool enabled)', 'CORE_EXPORT void core_set_vector_mb(int enabled, int shutter, int tolerance, int debug, int velocity_rejection, int mode, int strength, int near_depth) {\n\tvector_mb::enabled.store(enabled != 0);\n\tvector_mb::shutter.store(shutter < 0 ? 0 : shutter > 200 ? 200 : shutter);\n\tvector_mb::tolerance.store(tolerance < 1 ? 1 : tolerance > 50 ? 50 : tolerance);\n\tvector_mb::debug.store(debug < 0 || debug > 5 ? 0 : debug);\n\tvector_mb::motion_reject.store(velocity_rejection < 0 ? 0 : velocity_rejection > 100 ? 100 : velocity_rejection);\n\tvector_mb::mask_mode.store(mode < 0 || mode > 2 ? 0 : mode);\n\tvector_mb::mask_strength.store(strength < 0 ? 0 : strength > 100 ? 100 : strength);\n\tvector_mb::mask_near.store(near_depth < 1 ? 1 : near_depth > 100 ? 100 : near_depth);\n}\nCORE_EXPORT unsigned core_vector_mb_frames() { return vector_mb::frames.load(); }\n\nCORE_EXPORT void core_set_hotkeys(bool enabled)'),
+    ('CORE_EXPORT void core_set_hotkeys(bool enabled)', 'CORE_EXPORT void core_set_vector_mb(int enabled, int shutter, int tolerance, int debug, int velocity_rejection, int mode, int strength, int near_depth, int world_depth) {\n\tvector_mb::enabled.store(enabled != 0);\n\tvector_mb::shutter.store(shutter < 0 ? 0 : shutter > 200 ? 200 : shutter);\n\tvector_mb::tolerance.store(tolerance < 1 ? 1 : tolerance > 50 ? 50 : tolerance);\n\tvector_mb::debug.store(debug < 0 || debug > 5 ? 0 : debug);\n\tvector_mb::motion_reject.store(velocity_rejection < 0 ? 0 : velocity_rejection > 100 ? 100 : velocity_rejection);\n\tvector_mb::mask_mode.store(mode < 0 || mode > 2 ? 0 : mode);\n\tvector_mb::mask_strength.store(strength < 0 ? 0 : strength > 100 ? 100 : strength);\n\tvector_mb::mask_near.store(near_depth < 1 ? 1 : near_depth > 100 ? 100 : near_depth);\n\tvector_mb::world_depth.store(world_depth < 0 ? 0 : world_depth > 100 ? 100 : world_depth);\n}\nCORE_EXPORT unsigned core_vector_mb_frames() { return vector_mb::frames.load(); }\n\nCORE_EXPORT void core_set_hotkeys(bool enabled)'),
     ('\tstop_character_motion();\n\tstop_video_vsr();','\tstop_character_motion();\n\tstop_video_vsr();\n\tvector_mb::reset();')
 ])
 edit("host.h", [
-    ('extern "C" bool core_has_video_vsr();','extern "C" bool core_has_video_vsr();\nextern "C" void core_set_vector_mb(int,int,int,int,int,int,int,int);\nextern "C" unsigned core_vector_mb_frames();')
+    ('extern "C" bool core_has_video_vsr();','extern "C" bool core_has_video_vsr();\nextern "C" void core_set_vector_mb(int,int,int,int,int,int,int,int,int);\nextern "C" unsigned core_vector_mb_frames();')
 ])
 edit("loader.cpp", [
-    ('bool g_hotkeys_enabled = true;', 'bool g_hotkeys_enabled = true;\n#ifdef ACS_SINGLE\nbool g_mb_enabled = true;\nint g_mb_shutter = 50, g_mb_depth = 10, g_mb_debug = 0, g_mb_velocity = 50, g_mb_mask=2, g_mb_protection=100, g_mb_near=15;\nvoid update_mb() { core_set_vector_mb(g_mb_enabled, g_mb_shutter, g_mb_depth, g_mb_debug, g_mb_velocity,g_mb_mask,g_mb_protection,g_mb_near); }\n#endif'),
+    ('bool g_hotkeys_enabled = true;', 'bool g_hotkeys_enabled = true;\n#ifdef ACS_SINGLE\nbool g_mb_enabled = true;\nint g_mb_shutter = 50, g_mb_depth = 10, g_mb_debug = 0, g_mb_velocity = 50, g_mb_mask=2, g_mb_protection=100, g_mb_near=15, g_mb_world_depth=0;\nvoid update_mb() { core_set_vector_mb(g_mb_enabled, g_mb_shutter, g_mb_depth, g_mb_debug, g_mb_velocity,g_mb_mask,g_mb_protection,g_mb_near,g_mb_world_depth); }\n#endif'),
     ('\tif (ImGui::Checkbox("Enable hotkeys", &g_hotkeys_enabled))',
      '''#ifdef ACS_SINGLE
     ImGui::Separator();
@@ -34,6 +34,8 @@ edit("loader.cpp", [
     bool mb_changed = ImGui::Checkbox("Vector Motion Blur", &g_mb_enabled);
     mb_changed |= ImGui::SliderInt("Shutter speed (%)", &g_mb_shutter, 0, 200);
     mb_changed |= ImGui::SliderInt("Depth tolerance (%)", &g_mb_depth, 1, 50);
+    mb_changed |= ImGui::SliderInt("World depth rejection (%)",&g_mb_world_depth,0,100);
+    ImGui::TextUnformatted("0% = unrestricted static scenery; 100% = original depth gate.");
     mb_changed |= ImGui::SliderInt("Velocity rejection (%)", &g_mb_velocity, 0, 100);
     const char *mask_modes[]={"Off","All native moving marks","Near player candidate"};
     mb_changed |= ImGui::Combo("Character mask mode",&g_mb_mask,mask_modes,3);
@@ -51,6 +53,7 @@ edit("loader.cpp", [
         reshade::set_config_value(nullptr, "SyndicateIntegrated", "CharacterMaskMode", g_mb_mask);
         reshade::set_config_value(nullptr, "SyndicateIntegrated", "CharacterProtection", g_mb_protection);
         reshade::set_config_value(nullptr, "SyndicateIntegrated", "CharacterNearDepth", g_mb_near);
+        reshade::set_config_value(nullptr, "SyndicateIntegrated", "WorldDepthRejection", g_mb_world_depth);
     }
     ImGui::Text("32 taps | DLSS motion field | blur passes %u", core_vector_mb_frames());
     ImGui::TextDisabled("Candidate is not a unique player ID; inspect mask diagnostics");
@@ -65,6 +68,7 @@ edit("loader.cpp", [
         reshade::get_config_value(nullptr, "SyndicateIntegrated", "CharacterMaskMode", g_mb_mask);
         reshade::get_config_value(nullptr, "SyndicateIntegrated", "CharacterProtection", g_mb_protection);
         reshade::get_config_value(nullptr, "SyndicateIntegrated", "CharacterNearDepth", g_mb_near);
+        reshade::get_config_value(nullptr, "SyndicateIntegrated", "WorldDepthRejection", g_mb_world_depth);
         update_mb();
 #endif'''),
     ('extern "C" __declspec(dllexport) const char *NAME = "AC Syndicate DLSS";',

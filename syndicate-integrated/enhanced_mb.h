@@ -1,7 +1,7 @@
 // Original enhancement to Gabarsolon's MIT-licensed acsyndicate.
 using Microsoft::WRL::ComPtr;
 namespace vector_mb {
-std::atomic<int> enabled{1}, shutter{50}, tolerance{10}, debug{0}, motion_reject{50}, mask_mode{2}, mask_strength{100}, mask_near{15};
+std::atomic<int> enabled{1}, shutter{50}, tolerance{10}, debug{0}, motion_reject{50}, mask_mode{2}, mask_strength{100}, mask_near{15}, world_depth{0};
 std::atomic<unsigned> frames{0};
 static ComPtr<ID3D11ComputeShader> cs;
 static ComPtr<ID3D11Buffer> constants;
@@ -64,7 +64,7 @@ static ID3D11Texture2D* apply(ID3D11DeviceContext* ctx,ID3D11Texture2D* scene,ID
   if(!mr||FAILED(mr.As(&mt)))marks=nullptr;
   else {mt->GetDesc(&mm);if(ms.ViewDimension!=D3D11_SRV_DIMENSION_TEXTURE2D||ms.Texture2D.MostDetailedMip!=0||mm.Width!=md.Width||mm.Height!=md.Height||mm.SampleDesc.Count!=1||mm.ArraySize!=1)marks=nullptr;}
  }
- const float p[12]={shutter.load()*.01f,tolerance.load()*.01f,float(debug.load()),96.f,motion_reject.load()*.01f,float(mask_mode.load()),mask_strength.load()*.01f,mask_near.load()*.001f,marks?1.f:0.f,.5f,0,0};
+ const float p[12]={shutter.load()*.01f,tolerance.load()*.01f,float(debug.load()),96.f,motion_reject.load()*.01f,float(mask_mode.load()),mask_strength.load()*.01f,mask_near.load()*.001f,marks?1.f:0.f,.5f,world_depth.load()*.01f,0};
  ctx->ClearState();
  ctx->UpdateSubresource(constants.Get(),0,nullptr,p,0,0);
  ID3D11ShaderResourceView* srvs[]={*view,mv.Get(),depth,marks};ID3D11UnorderedAccessView* u=output_uav.Get();ID3D11Buffer* cb=constants.Get();

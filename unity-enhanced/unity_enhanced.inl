@@ -2,7 +2,7 @@
 using Microsoft::WRL::ComPtr;
 namespace enhanced {
 static bool enabled=true; static float shutter=50.f, reject=10.f, motion_reject=50.f; static int debug=0;
-static int mask_mode=2; static float mask_strength=100.f,mask_near=15.f;
+static int mask_mode=2; static float mask_strength=100.f,mask_near=15.f,world_depth=0.f;
 static bool frame_valid=false, reported=false;
 static const char* status="Waiting for DLAA delivery";
 static unsigned last_status_frame=0;
@@ -23,6 +23,7 @@ static void load(){
  mask_mode=std::clamp((int)GetPrivateProfileIntW(L"MotionBlur",L"CharacterMaskMode",2,p.c_str()),0,2);
  mask_strength=std::clamp((float)GetPrivateProfileIntW(L"MotionBlur",L"CharacterProtection",100,p.c_str()),0.f,100.f);
  mask_near=std::clamp((float)GetPrivateProfileIntW(L"MotionBlur",L"CharacterNearDepth",15,p.c_str()),1.f,100.f);
+ world_depth=std::clamp((float)GetPrivateProfileIntW(L"MotionBlur",L"WorldDepthRejection",0,p.c_str()),0.f,100.f);
  shutter=std::clamp(shutter,0.f,200.f); reject=std::clamp(reject,1.f,50.f);
 }
 static void save(){
@@ -33,11 +34,14 @@ static void save(){
  WritePrivateProfileStringW(L"MotionBlur",L"CharacterMaskMode",std::to_wstring(mask_mode).c_str(),p.c_str());
  WritePrivateProfileStringW(L"MotionBlur",L"CharacterProtection",std::to_wstring((int)mask_strength).c_str(),p.c_str());
  WritePrivateProfileStringW(L"MotionBlur",L"CharacterNearDepth",std::to_wstring((int)mask_near).c_str(),p.c_str());
+ WritePrivateProfileStringW(L"MotionBlur",L"WorldDepthRejection",std::to_wstring((int)world_depth).c_str(),p.c_str());
 }
 static void overlay(effect_runtime*){
  bool changed=ImGui::Checkbox("Vector Motion Blur",&enabled);
  changed|=ImGui::SliderFloat("Shutter speed (%)",&shutter,0.f,200.f,"%.0f");
  changed|=ImGui::SliderFloat("Depth tolerance (%)",&reject,1.f,50.f,"%.0f");
+ changed|=ImGui::SliderFloat("World depth rejection (%)",&world_depth,0.f,100.f,"%.0f");
+ ImGui::TextUnformatted("0% = unrestricted static scenery; 100% = original depth gate.");
  changed|=ImGui::SliderFloat("Velocity rejection (%)",&motion_reject,0.f,100.f,"%.0f");
  const char* modes[]={"Off","All native moving marks","Near player candidate"};
  changed|=ImGui::Combo("Character mask mode",&mask_mode,modes,3);
@@ -49,7 +53,7 @@ static void overlay(effect_runtime*){
  ImGui::RadioButton("Depth",&debug,2);
  ImGui::RadioButton("Rejection coverage",&debug,3);
  ImGui::RadioButton("Character mask",&debug,4); ImGui::SameLine(); ImGui::RadioButton("Native moving marks",&debug,5);
- ImGui::TextUnformatted("32 samples | Post-DLAA | Character mask experiment");
+ ImGui::TextUnformatted("32 samples | Post-DLAA | World depth separation v0.2.2");
  ImGui::TextUnformatted("White = protected candidate; raw marks are not player IDs.");
  if(debug==3)ImGui::TextUnformatted("Blue: low motion | red: rejected | green: accepted");
  ImGui::TextUnformatted(status);
@@ -60,7 +64,7 @@ Texture2D<float4> Scene:register(t0);
 Texture2D<float2> Motion:register(t1);
 Texture2D<float> Depth:register(t2);
 SamplerState LinearClamp:register(s0);
-cbuffer Params:register(b0){float2 Size;float Shutter;float Tolerance;float Debug;float VelocityRejection;float MaskMode;float MaskStrength;float NearCut;float MaskAvailable;float MarkThreshold;float Pad;}
+cbuffer Params:register(b0){float2 Size;float Shutter;float Tolerance;float Debug;float VelocityRejection;float MaskMode;float MaskStrength;float NearCut;float MaskAvailable;float MarkThreshold;float WorldDepthRejection;}
 struct V{float4 pos:SV_Position;float2 uv:TEXCOORD0;};
 V VS(uint id:SV_VertexID){V o;float2 p=float2((id<<1)&2,id&2);o.uv=p;o.pos=float4(p*float2(2,-2)+float2(-1,1),0,1);return o;}
 int2 coord(float2 uv){return clamp(int2(uv*Size),int2(0,0),int2(Size)-1);}
@@ -80,9 +84,9 @@ float characterMask(int2 p,float2 uv,float z){
  return marked*nearWeight*(1-smoothstep(.75,1.0,radius));
 }
 
-// Shared Unity/Syndicate rejection. Same-direction animated motion can differ
-// in magnitude without being a different surface. Never bypass the depth gate.
-float mb_weight(float z,float d,float2 v,float2 m,float tol,float rejection){
+// Static world surfaces can cross depth discontinuities during camera pans.
+// Retain original depth gate whenever either pixel is marked as moving, or marks are unavailable.
+float mb_weight(float z,float d,float2 v,float2 m,float tol,float rejection,float depthStrength){
  float dd=abs(z-d)/max(max(abs(z),abs(d)),1e-5);
  float dw=1-smoothstep(tol*.55,tol,dd);
  float a=length(v),b=length(m);
@@ -93,7 +97,7 @@ float mb_weight(float z,float d,float2 v,float2 m,float tol,float rejection){
  float stationary=1-smoothstep(.35,1.5,b);
  float conflict=max(direction*.85,max(magnitude*.6,stationary*.85));
  float vw=1-saturate(rejection)*conflict;
- return dw*dw*vw;
+ return lerp(1.0,dw*dw,saturate(depthStrength))*vw;
 }
 
 float4 PS(V i):SV_Target{
@@ -104,6 +108,7 @@ float4 PS(V i):SV_Target{
  if(Debug>4.5)return float4((MaskAvailable>.5?rawMark(p):0).xxx,1);
  if(Debug>3.5)return float4(cm.xxx,1);
  float protect=cm*MaskStrength;
+ float centerMark=MaskAvailable>.5?rawMark(p):1;
  if(Debug<.5&&protect>=.999)return orig;
  if(Debug>1.5&&Debug<2.5)return float4(saturate(log2(1+max(0,z)*1000)/10).xxx,1);
  if(Debug>0.5&&Debug<1.5)return float4(saturate(0.5+v/64),saturate(length(v)/32),1);
@@ -115,7 +120,9 @@ float4 PS(V i):SV_Target{
   if(any(q<0)||any(q>=1))continue;
   int2 qp=coord(q);float d=Depth.Load(int3(qp,0));float2 m=Motion.Load(int3(qp,0));
   if(!isfinite(d)||!finite2(m))continue;
-  float w=mb_weight(z,d,v,m,Tolerance,VelocityRejection);
+  float depthStrength=1;
+  [branch] if(MaskAvailable>.5&&centerMark<.5&&WorldDepthRejection<1)depthStrength=rawMark(qp)>.5?1:WorldDepthRejection;
+  float w=mb_weight(z,d,v,m,Tolerance,VelocityRejection,depthStrength);
   [branch] if(MaskMode>.5&&MaskAvailable>.5&&MaskStrength>0)w*=1-MaskStrength*saturate(abs(cm-characterMask(qp,q,d)));
   sum+=Scene.Load(int3(qp,0))*w;weight+=w;
  }
@@ -184,7 +191,7 @@ static void apply(effect_runtime* rt,ID3D11DeviceContext* ctx,resource_view targ
  }
  // The caller has swapped to an isolated D3D11 context state.
  ctx->ClearState();ctx->CopySubresourceRegion(scratch.Get(),0,0,0,0,tex.Get(),src_sub,nullptr);
- float p[12]={(float)width,(float)height,shutter,reject/100.f,(float)debug,motion_reject/100.f,float(mask_mode),mask_strength/100.f,mask_near*.001f,marks?1.f:0.f,.25f,0};ctx->UpdateSubresource(cb.Get(),0,nullptr,p,0,0);
+ float p[12]={(float)width,(float)height,shutter,reject/100.f,(float)debug,motion_reject/100.f,float(mask_mode),mask_strength/100.f,mask_near*.001f,marks?1.f:0.f,.25f,world_depth*.01f};ctx->UpdateSubresource(cb.Get(),0,nullptr,p,0,0);
  D3D11_VIEWPORT vp{0,0,(float)width,(float)height,0,1};ctx->RSSetViewports(1,&vp);
  ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);ctx->VSSetShader(vs.Get(),nullptr,0);ctx->PSSetShader(ps.Get(),nullptr,0);
  ID3D11Buffer* b=cb.Get();ctx->PSSetConstantBuffers(0,1,&b);ID3D11SamplerState* sm=sampler.Get();ctx->PSSetSamplers(0,1,&sm);
