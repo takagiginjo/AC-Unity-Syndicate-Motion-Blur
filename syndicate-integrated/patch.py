@@ -191,3 +191,8 @@ edit("loader.cpp",[
     ("if(type==indirect_command::dispatch){on_dispatch_atmosphere(cmd_list,0,0,0);return false;}\n return handle(cmd_list);","if(type==indirect_command::dispatch){on_dispatch_atmosphere(cmd_list,0,0,0);return false;}\n if(cmd_list->get_device()->get_api()==device_api::d3d11&&player_probe::recording.load()) player_probe::capture(reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native()),0,0,0,0,false,true);\n return handle(cmd_list);"),
     ("Ctrl+F5: player identity capture (two frames)","Ctrl+F5: player identity capture (eight frames)")
 ])
+
+edit("loader.cpp",[
+    (" if(cmd_list->get_device()->get_api()==device_api::d3d11) player_probe::capture(reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native()),n,instances,first,base,true);"," if(cmd_list->get_device()->get_api()==device_api::d3d11){auto*ctx=reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native());player_probe::capture(ctx,n,instances,first,base,true);if(instances==1&&player_probe::hide(ctx,n,first,base))return true;}"),
+    ("    ImGui::TextDisabled(\"Ctrl+F5: player identity capture (eight frames)\");","    ImGui::TextDisabled(\"Ctrl+F5: targeted player identity capture (eight frames)\");\n    player_probe::overlay();")
+])

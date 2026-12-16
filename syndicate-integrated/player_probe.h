@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cctype>
 #include <atomic>
+#include <imgui.h>
 namespace player_probe {
 using Microsoft::WRL::ComPtr;
 struct Shader {uint32_t hash=0;bool skeletal=false;std::vector<unsigned char> code;};
@@ -30,6 +31,40 @@ static std::unordered_set<uint32_t> dumped;
 struct Pending {ComPtr<ID3D11Buffer> staging;std::wstring path;UINT size;};
 static std::vector<Pending> pending;
 static unsigned copies=0;
+static std::atomic<bool> isolate{false}, draining{false};
+static std::atomic<unsigned> selected{0}, suppressed{0};
+struct Mesh {uint32_t hash;UINT bytes,stride,offset,indexBytes,indexOffset,n,first;INT base;
+ bool operator==(const Mesh&o)const{return hash==o.hash&&bytes==o.bytes&&stride==o.stride&&offset==o.offset&&indexBytes==o.indexBytes&&indexOffset==o.indexOffset&&n==o.n&&first==o.first&&base==o.base;}};
+static std::vector<Mesh> candidates;
+static bool target(uint32_t hash){switch(hash){case 0xd5a2cd14:case 0x82bda866:case 0xdded0c8f:case 0xb750e4d9:case 0x3274b2fa:case 0x9c1365a4:return true;default:return false;}}
+static bool mesh_key(ID3D11DeviceContext*c,uint32_t hash,UINT n,UINT first,INT base,Mesh&key){
+ ComPtr<ID3D11Buffer> vb,ib;UINT stride=0,offset=0,io=0;DXGI_FORMAT fmt{};
+ c->IAGetVertexBuffers(0,1,vb.GetAddressOf(),&stride,&offset);c->IAGetIndexBuffer(ib.GetAddressOf(),&fmt,&io);
+ if(!vb||!ib)return false;D3D11_BUFFER_DESC v{},i{};vb->GetDesc(&v);ib->GetDesc(&i);
+ key={hash,v.ByteWidth,stride,offset,i.ByteWidth,io,n,first,base};return true;
+}
+static bool hide(ID3D11DeviceContext*c,UINT n,UINT first,INT base){
+ if(!isolate.load())return false;
+ std::lock_guard<std::mutex> lock(mutex);
+ unsigned index=selected.load();if(index>=candidates.size())return false;
+ ComPtr<ID3D11VertexShader> shader;c->VSGetShader(shader.GetAddressOf(),nullptr,nullptr);
+ auto it=vs.find(reinterpret_cast<uint64_t>(shader.Get()));if(it==vs.end()||!target(it->second.hash))return false;
+ Mesh key{};if(!mesh_key(c,it->second.hash,n,first,base,key)||!(key==candidates[index]))return false;
+ ++suppressed;return true;
+}
+static void overlay(){
+ ImGui::Separator();ImGui::TextUnformatted("Player mesh diagnostic");
+ std::lock_guard<std::mutex> lock(mutex);
+ ImGui::Text("Candidate signatures: %u",unsigned(candidates.size()));
+ int index=int(selected.load());int maximum=candidates.empty()?0:int(candidates.size()-1);
+ if(index>maximum){index=maximum;selected.store(unsigned(index));}
+ if(ImGui::SliderInt("Candidate index",&index,0,maximum)){selected.store(unsigned(index));suppressed.store(0);}
+ bool on=isolate.load();if(ImGui::Checkbox("Hide selected mesh (diagnostic only)",&on))isolate.store(on);
+ if(!candidates.empty()){const auto&m=candidates[index];ImGui::Text("VS %08x | indices %u | VB %u | IB %u",m.hash,m.n,m.bytes,m.indexBytes);}
+ ImGui::Text("Suppressed draws: %u",suppressed.load());
+ if(ImGui::Button("Restore all meshes"))isolate.store(false);
+ ImGui::TextDisabled("Ctrl+F5 refreshes candidate list and disables hiding.");
+}
 static void remember(uint64_t handle,const void*data,size_t n){
  if(!data||!n||n>1024*1024)return;
  Shader s;auto b=static_cast<const unsigned char*>(data);s.hash=2166136261u;
@@ -51,18 +86,21 @@ static void poll(){
  if(key&&!previous&&!armed&&pending.empty()){
  wchar_t name[96];swprintf(name,96,L"ACS-Player-%llu-%u",(unsigned long long)GetTickCount64(),++serial);
  folder=name;CreateDirectoryW(folder.c_str(),nullptr);log=_wfopen((folder+L"\\draws.txt").c_str(),L"w");
- armed=log!=nullptr;frames=draws=copies=immediate=deferred=unknown=indirect=0;recording.store(armed);dumped.clear();if(log)fprintf(log,"Eight presentation intervals; deferred contexts metadata only. Resource addresses valid only within session; skeletal flag from reflection. CB snapshots before draw.\n");
+ armed=log!=nullptr;isolate.store(false);candidates.clear();selected.store(0);suppressed.store(0);frames=draws=copies=immediate=deferred=unknown=indirect=0;recording.store(armed);dumped.clear();if(log)fprintf(log,"Eight presentation intervals; six targeted vertex shaders; deferred contexts metadata only. Resource addresses valid only within session; skeletal flag from reflection. CB snapshots before draw.\n");
  }previous=key;
 }
 static void capture(ID3D11DeviceContext*c,UINT n,UINT instances,UINT first,INT base,bool indexed,bool is_indirect=false){
+ if(!recording.load()&&!draining.load())return;
  const bool imm=c->GetType()==D3D11_DEVICE_CONTEXT_IMMEDIATE;
  std::lock_guard<std::mutex> lock(mutex);
- if(!armed){if(!imm)return;for(auto it=pending.begin();it!=pending.end();){D3D11_MAPPED_SUBRESOURCE m{};HRESULT hr=c->Map(it->staging.Get(),0,D3D11_MAP_READ,D3D11_MAP_FLAG_DO_NOT_WAIT,&m);if(hr==DXGI_ERROR_WAS_STILL_DRAWING){++it;continue;}if(SUCCEEDED(hr)){FILE*f=_wfopen(it->path.c_str(),L"wb");if(f){fwrite(m.pData,1,it->size,f);fclose(f);}c->Unmap(it->staging.Get(),0);}it=pending.erase(it);}return;}
+ if(!armed){if(!imm)return;for(auto it=pending.begin();it!=pending.end();){D3D11_MAPPED_SUBRESOURCE m{};HRESULT hr=c->Map(it->staging.Get(),0,D3D11_MAP_READ,D3D11_MAP_FLAG_DO_NOT_WAIT,&m);if(hr==DXGI_ERROR_WAS_STILL_DRAWING){++it;continue;}if(SUCCEEDED(hr)){FILE*f=_wfopen(it->path.c_str(),L"wb");if(f){fwrite(m.pData,1,it->size,f);fclose(f);}c->Unmap(it->staging.Get(),0);}it=pending.erase(it);}draining.store(!pending.empty());return;}
  if(!log||draws>=20000||(!is_indirect&&n<24))return;
  if(imm)++immediate;else ++deferred;if(is_indirect)++indirect;
  ComPtr<ID3D11VertexShader> shader;c->VSGetShader(shader.GetAddressOf(),nullptr,nullptr);if(!shader)return;
  auto it=vs.find(reinterpret_cast<uint64_t>(shader.Get()));Shader fallback;if(it==vs.end())++unknown;
  const Shader&s=it==vs.end()?fallback:it->second;
+ if(!target(s.hash))return;
+ if(indexed&&!is_indirect){Mesh key{};if(mesh_key(c,s.hash,n,first,base,key)){auto found=std::find(candidates.begin(),candidates.end(),key);if(found==candidates.end()&&candidates.size()<4096){fprintf(log,"CANDIDATE %u VS=%08x count=%u first=%u base=%d VB=%u IB=%u\n",unsigned(candidates.size()),key.hash,key.n,key.first,key.base,key.bytes,key.indexBytes);candidates.push_back(key);}}}
  unsigned id=++draws;ComPtr<ID3D11PixelShader> ps;c->PSGetShader(ps.GetAddressOf(),nullptr,nullptr);
  fprintf(log,"DRAW %u frame=%u vs=%08x skeletal=%d ps=%p indexed=%d count=%u instances=%u first=%u base=%d immediate=%d indirect=%d vs_ptr=%p\n",id,frames,s.hash,int(s.skeletal),(void*)ps.Get(),int(indexed),n,instances,first,base,int(imm),int(is_indirect),(void*)shader.Get());
  ID3D11Buffer* vb[8]={};UINT stride[8]={},offset[8]={};c->IAGetVertexBuffers(0,8,vb,stride,offset);
@@ -73,7 +111,7 @@ static void capture(ID3D11DeviceContext*c,UINT n,UINT instances,UINT first,INT b
  for(UINT i=0;i<16;i++)if(srv[i]){ComPtr<ID3D11Resource> r;srv[i]->GetResource(r.GetAddressOf());fprintf(log," PS_SRV %u resource=%p\n",i,(void*)r.Get());srv[i]->Release();}
  ID3D11Buffer* cb[14]={};c->VSGetConstantBuffers(0,14,cb);ComPtr<ID3D11Device>d;c->GetDevice(d.GetAddressOf());
  for(UINT i=0;i<14;i++)if(cb[i]){D3D11_BUFFER_DESC bd{};cb[i]->GetDesc(&bd);fprintf(log," VS_CB %u ptr=%p bytes=%u\n",i,(void*)cb[i],bd.ByteWidth);
- if(imm&&s.skeletal&&copies<512&&bd.ByteWidth<=65536){D3D11_BUFFER_DESC st{};st.ByteWidth=bd.ByteWidth;st.Usage=D3D11_USAGE_STAGING;st.CPUAccessFlags=D3D11_CPU_ACCESS_READ;ComPtr<ID3D11Buffer> copy;if(SUCCEEDED(d->CreateBuffer(&st,nullptr,copy.GetAddressOf()))){c->CopyResource(copy.Get(),cb[i]);wchar_t name[64];swprintf(name,64,L"draw_%05u_b%u.bin",id,i);pending.push_back({copy,folder+L"\\"+name,bd.ByteWidth});++copies;}}
+ if(imm&&s.skeletal&&copies<512&&bd.ByteWidth<=65536){D3D11_BUFFER_DESC st{};st.ByteWidth=bd.ByteWidth;st.Usage=D3D11_USAGE_STAGING;st.CPUAccessFlags=D3D11_CPU_ACCESS_READ;ComPtr<ID3D11Buffer> copy;if(SUCCEEDED(d->CreateBuffer(&st,nullptr,copy.GetAddressOf()))){c->CopyResource(copy.Get(),cb[i]);wchar_t name[64];swprintf(name,64,L"draw_%05u_b%u.bin",id,i);pending.push_back({copy,folder+L"\\"+name,bd.ByteWidth});++copies;draining.store(true);}}
  cb[i]->Release();}
 }
 }
