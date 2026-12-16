@@ -48,7 +48,7 @@ jobs:
           Copy-Item syndicate-integrated/README.md dist/README.md
       - uses: actions/upload-artifact@v4
         with:
-          name: ACS-Integrated-v0.3.14-player-probe
+          name: ACS-Integrated-v0.3.15-player-probe-wide
           path: |
             dist/acsdlss.addon64
             dist/UPSTREAM-LICENSE.txt

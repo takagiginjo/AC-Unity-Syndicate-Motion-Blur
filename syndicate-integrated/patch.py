@@ -186,3 +186,8 @@ edit("loader.cpp",[
     ("\tatmosphere_capture::poll();","\tatmosphere_capture::poll();\n player_probe::poll();"),
     ("    ImGui::TextUnformatted(\"Syndicate Enhanced | Post-DLSS Vector MB\");","    ImGui::TextUnformatted(\"Syndicate Enhanced | Post-DLSS Vector MB\");\n    ImGui::TextDisabled(\"Ctrl+F5: player identity capture (two frames)\");")
 ])
+
+edit("loader.cpp",[
+    ("if(type==indirect_command::dispatch){on_dispatch_atmosphere(cmd_list,0,0,0);return false;}\n return handle(cmd_list);","if(type==indirect_command::dispatch){on_dispatch_atmosphere(cmd_list,0,0,0);return false;}\n if(cmd_list->get_device()->get_api()==device_api::d3d11&&player_probe::recording.load()) player_probe::capture(reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native()),0,0,0,0,false,true);\n return handle(cmd_list);"),
+    ("Ctrl+F5: player identity capture (two frames)","Ctrl+F5: player identity capture (eight frames)")
+])

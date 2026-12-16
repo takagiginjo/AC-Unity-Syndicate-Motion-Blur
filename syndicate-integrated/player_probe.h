@@ -13,6 +13,7 @@
 #include <mutex>
 #include <algorithm>
 #include <cctype>
+#include <atomic>
 namespace player_probe {
 using Microsoft::WRL::ComPtr;
 struct Shader {uint32_t hash=0;bool skeletal=false;std::vector<unsigned char> code;};
@@ -21,6 +22,8 @@ static std::unordered_map<uint64_t,Shader> vs;
 static size_t cached=0;
 static bool armed=false,previous=false;
 static unsigned serial=0,frames=0,draws=0;
+static unsigned immediate=0,deferred=0,unknown=0,indirect=0;
+static std::atomic<bool> recording{false};
 static FILE* log=nullptr;
 static std::wstring folder;
 static std::unordered_set<uint32_t> dumped;
@@ -43,24 +46,25 @@ static void remember(uint64_t handle,const void*data,size_t n){
 static void forget(uint64_t handle){std::lock_guard<std::mutex> lock(mutex);auto it=vs.find(handle);if(it!=vs.end()){cached-=it->second.code.size();vs.erase(it);}}
 static void poll(){
  std::lock_guard<std::mutex> lock(mutex);
- if(armed){if(++frames>=2){armed=false;if(log){fprintf(log,"END draws=%u pending=%zu\n",draws,pending.size());fclose(log);log=nullptr;}}}
+ if(armed){if(++frames>=8){armed=false;recording.store(false);if(log){fprintf(log,"END draws=%u immediate=%u deferred=%u unknown_vs=%u indirect=%u pending=%zu\n",draws,immediate,deferred,unknown,indirect,pending.size());fclose(log);log=nullptr;}}}
  bool key=(GetAsyncKeyState(VK_CONTROL)&0x8000)&&(GetAsyncKeyState(VK_F5)&0x8000);
  if(key&&!previous&&!armed&&pending.empty()){
  wchar_t name[96];swprintf(name,96,L"ACS-Player-%llu-%u",(unsigned long long)GetTickCount64(),++serial);
  folder=name;CreateDirectoryW(folder.c_str(),nullptr);log=_wfopen((folder+L"\\draws.txt").c_str(),L"w");
- armed=log!=nullptr;frames=draws=copies=0;dumped.clear();if(log)fprintf(log,"Two presentation intervals. Resource addresses valid only within session; skeletal flag from reflection. CB snapshots before draw.\n");
+ armed=log!=nullptr;frames=draws=copies=immediate=deferred=unknown=indirect=0;recording.store(armed);dumped.clear();if(log)fprintf(log,"Eight presentation intervals; deferred contexts metadata only. Resource addresses valid only within session; skeletal flag from reflection. CB snapshots before draw.\n");
  }previous=key;
 }
-static void capture(ID3D11DeviceContext*c,UINT n,UINT instances,UINT first,INT base,bool indexed){
- if(c->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE)return;
+static void capture(ID3D11DeviceContext*c,UINT n,UINT instances,UINT first,INT base,bool indexed,bool is_indirect=false){
+ const bool imm=c->GetType()==D3D11_DEVICE_CONTEXT_IMMEDIATE;
  std::lock_guard<std::mutex> lock(mutex);
- if(!armed){for(auto it=pending.begin();it!=pending.end();){D3D11_MAPPED_SUBRESOURCE m{};HRESULT hr=c->Map(it->staging.Get(),0,D3D11_MAP_READ,D3D11_MAP_FLAG_DO_NOT_WAIT,&m);if(hr==DXGI_ERROR_WAS_STILL_DRAWING){++it;continue;}if(SUCCEEDED(hr)){FILE*f=_wfopen(it->path.c_str(),L"wb");if(f){fwrite(m.pData,1,it->size,f);fclose(f);}c->Unmap(it->staging.Get(),0);}it=pending.erase(it);}return;}
- if(!log||draws>=6000||n<24)return;
+ if(!armed){if(!imm)return;for(auto it=pending.begin();it!=pending.end();){D3D11_MAPPED_SUBRESOURCE m{};HRESULT hr=c->Map(it->staging.Get(),0,D3D11_MAP_READ,D3D11_MAP_FLAG_DO_NOT_WAIT,&m);if(hr==DXGI_ERROR_WAS_STILL_DRAWING){++it;continue;}if(SUCCEEDED(hr)){FILE*f=_wfopen(it->path.c_str(),L"wb");if(f){fwrite(m.pData,1,it->size,f);fclose(f);}c->Unmap(it->staging.Get(),0);}it=pending.erase(it);}return;}
+ if(!log||draws>=20000||(!is_indirect&&n<24))return;
+ if(imm)++immediate;else ++deferred;if(is_indirect)++indirect;
  ComPtr<ID3D11VertexShader> shader;c->VSGetShader(shader.GetAddressOf(),nullptr,nullptr);if(!shader)return;
- auto it=vs.find(reinterpret_cast<uint64_t>(shader.Get()));if(it==vs.end())return;
- const Shader&s=it->second;
+ auto it=vs.find(reinterpret_cast<uint64_t>(shader.Get()));Shader fallback;if(it==vs.end())++unknown;
+ const Shader&s=it==vs.end()?fallback:it->second;
  unsigned id=++draws;ComPtr<ID3D11PixelShader> ps;c->PSGetShader(ps.GetAddressOf(),nullptr,nullptr);
- fprintf(log,"DRAW %u frame=%u vs=%08x skeletal=%d ps=%p indexed=%d count=%u instances=%u first=%u base=%d\n",id,frames,s.hash,int(s.skeletal),(void*)ps.Get(),int(indexed),n,instances,first,base);
+ fprintf(log,"DRAW %u frame=%u vs=%08x skeletal=%d ps=%p indexed=%d count=%u instances=%u first=%u base=%d immediate=%d indirect=%d vs_ptr=%p\n",id,frames,s.hash,int(s.skeletal),(void*)ps.Get(),int(indexed),n,instances,first,base,int(imm),int(is_indirect),(void*)shader.Get());
  ID3D11Buffer* vb[8]={};UINT stride[8]={},offset[8]={};c->IAGetVertexBuffers(0,8,vb,stride,offset);
  for(UINT i=0;i<8;i++)if(vb[i]){D3D11_BUFFER_DESC bd{};vb[i]->GetDesc(&bd);fprintf(log," VB %u ptr=%p bytes=%u stride=%u offset=%u\n",i,(void*)vb[i],bd.ByteWidth,stride[i],offset[i]);vb[i]->Release();}
  ComPtr<ID3D11Buffer> ib;DXGI_FORMAT fmt{};UINT io=0;c->IAGetIndexBuffer(ib.GetAddressOf(),&fmt,&io);if(ib){D3D11_BUFFER_DESC bd{};ib->GetDesc(&bd);fprintf(log," IB ptr=%p bytes=%u format=%u offset=%u\n",(void*)ib.Get(),bd.ByteWidth,unsigned(fmt),io);}
@@ -69,7 +73,7 @@ static void capture(ID3D11DeviceContext*c,UINT n,UINT instances,UINT first,INT b
  for(UINT i=0;i<16;i++)if(srv[i]){ComPtr<ID3D11Resource> r;srv[i]->GetResource(r.GetAddressOf());fprintf(log," PS_SRV %u resource=%p\n",i,(void*)r.Get());srv[i]->Release();}
  ID3D11Buffer* cb[14]={};c->VSGetConstantBuffers(0,14,cb);ComPtr<ID3D11Device>d;c->GetDevice(d.GetAddressOf());
  for(UINT i=0;i<14;i++)if(cb[i]){D3D11_BUFFER_DESC bd{};cb[i]->GetDesc(&bd);fprintf(log," VS_CB %u ptr=%p bytes=%u\n",i,(void*)cb[i],bd.ByteWidth);
- if(s.skeletal&&copies<512&&bd.ByteWidth<=65536){D3D11_BUFFER_DESC st{};st.ByteWidth=bd.ByteWidth;st.Usage=D3D11_USAGE_STAGING;st.CPUAccessFlags=D3D11_CPU_ACCESS_READ;ComPtr<ID3D11Buffer> copy;if(SUCCEEDED(d->CreateBuffer(&st,nullptr,copy.GetAddressOf()))){c->CopyResource(copy.Get(),cb[i]);wchar_t name[64];swprintf(name,64,L"draw_%05u_b%u.bin",id,i);pending.push_back({copy,folder+L"\\"+name,bd.ByteWidth});++copies;}}
+ if(imm&&s.skeletal&&copies<512&&bd.ByteWidth<=65536){D3D11_BUFFER_DESC st{};st.ByteWidth=bd.ByteWidth;st.Usage=D3D11_USAGE_STAGING;st.CPUAccessFlags=D3D11_CPU_ACCESS_READ;ComPtr<ID3D11Buffer> copy;if(SUCCEEDED(d->CreateBuffer(&st,nullptr,copy.GetAddressOf()))){c->CopyResource(copy.Get(),cb[i]);wchar_t name[64];swprintf(name,64,L"draw_%05u_b%u.bin",id,i);pending.push_back({copy,folder+L"\\"+name,bd.ByteWidth});++copies;}}
  cb[i]->Release();}
 }
 }
