@@ -22,7 +22,7 @@ edit("core.cpp", [
      '\t\tcontext->CSSetShaderResources(0, 1, &g_depth_srv);\n\t\tif (enhanced_depth.Get() != g_depth_srv) enhanced_depth.Reset();\n\t\tenhanced_marks = g_marks;\n\t}\n\t{\n\t\tID3D11UnorderedAccessView *const outputs[2]'),
     ('\t\t*view = g_output_srv;\n\t\treturn g_output;', '\t\t*view = g_output_srv;\n\t\treturn vector_mb::apply(context, g_output, view, enhanced_depth.Get(), enhanced_marks.Get(), eval.InReset != 0);'),
     ('\t*view = g_sharp_srv;\n\treturn g_sharp;', '\t*view = g_sharp_srv;\n\treturn vector_mb::apply(context, g_sharp, view, enhanced_depth.Get(), enhanced_marks.Get(), eval.InReset != 0);'),
-    ('CORE_EXPORT void core_set_hotkeys(bool enabled)', 'CORE_EXPORT void core_set_vector_mb(int enabled, int shutter, int tolerance, int debug, int velocity_rejection, int mode, int strength, int near_depth, int world_depth) {\n\tvector_mb::enabled.store(enabled != 0);\n\tvector_mb::shutter.store(shutter < 0 ? 0 : shutter > 200 ? 200 : shutter);\n\tvector_mb::tolerance.store(tolerance < 1 ? 1 : tolerance > 50 ? 50 : tolerance);\n\tvector_mb::debug.store(debug < 0 || debug > 5 ? 0 : debug);\n\tvector_mb::motion_reject.store(velocity_rejection < 0 ? 0 : velocity_rejection > 100 ? 100 : velocity_rejection);\n\tvector_mb::mask_mode.store(mode < 0 || mode > 2 ? 0 : mode);\n\tvector_mb::mask_strength.store(strength < 0 ? 0 : strength > 100 ? 100 : strength);\n\tvector_mb::mask_near.store(near_depth < 1 ? 1 : near_depth > 100 ? 100 : near_depth);\n\tvector_mb::world_depth.store(world_depth < 0 ? 0 : world_depth > 100 ? 100 : world_depth);\n}\nCORE_EXPORT void core_set_enhanced_bias(int value) { g_enhanced_bias.store(value < 0 ? 0 : value > 100 ? 100 : value); }\nCORE_EXPORT void core_set_bleak(int p,int i,int c,int d) { bleak::preset.store(std::clamp(p,0,4)); bleak::intensity.store(std::clamp(i,0,100)); bleak::ca.store(std::clamp(c,0,300)); bleak::domain.store(std::clamp(d,0,1)); }\nCORE_EXPORT unsigned core_vector_mb_frames() { return vector_mb::frames.load(); }\n\nCORE_EXPORT void core_set_hotkeys(bool enabled)'),
+    ('CORE_EXPORT void core_set_hotkeys(bool enabled)', 'CORE_EXPORT void core_set_vector_mb(int enabled, int shutter, int tolerance, int debug, int velocity_rejection, int mode, int strength, int near_depth, int world_depth) {\n\tvector_mb::enabled.store(enabled != 0);\n\tvector_mb::shutter.store(shutter < 0 ? 0 : shutter > 200 ? 200 : shutter);\n\tvector_mb::tolerance.store(tolerance < 1 ? 1 : tolerance > 50 ? 50 : tolerance);\n\tvector_mb::debug.store(debug < 0 || debug > 5 ? 0 : debug);\n\tvector_mb::motion_reject.store(velocity_rejection < 0 ? 0 : velocity_rejection > 100 ? 100 : velocity_rejection);\n\tvector_mb::mask_mode.store(mode < 0 || mode > 2 ? 0 : mode);\n\tvector_mb::mask_strength.store(strength < 0 ? 0 : strength > 100 ? 100 : strength);\n\tvector_mb::mask_near.store(near_depth < 1 ? 1 : near_depth > 100 ? 100 : near_depth);\n\tvector_mb::world_depth.store(world_depth < 0 ? 0 : world_depth > 100 ? 100 : world_depth);\n}\nCORE_EXPORT void core_set_enhanced_bias(int value) { g_enhanced_bias.store(value < 0 ? 0 : value > 100 ? 100 : value); }\nCORE_EXPORT void core_set_bleak(int p,int i,int c,int d) { bleak::preset.store(std::clamp(p,0,4)); bleak::intensity.store(std::clamp(i,0,200)); bleak::ca.store(std::clamp(c,0,300)); bleak::domain.store(std::clamp(d,0,1)); }\nCORE_EXPORT unsigned core_vector_mb_frames() { return vector_mb::frames.load(); }\n\nCORE_EXPORT void core_set_hotkeys(bool enabled)'),
     ('\tstop_character_motion();\n\tstop_video_vsr();','\tstop_character_motion();\n\tstop_video_vsr();\n\tvector_mb::reset();')
 ])
 edit("host.h", [
@@ -54,7 +54,7 @@ edit("loader.cpp", [
     const char* bleak_names[]={"Weather","Morning","Midday","Evening","Night"};
     const char* bleak_domains[]={"Direct RGB","Linear RGB (sRGB conversion)"};
     mb_changed |= ImGui::Combo("Atmosphere",&g_bleak_p,bleak_names,5);
-    mb_changed |= ImGui::SliderInt("LUT intensity (%)",&g_bleak_i,0,100);
+    mb_changed |= ImGui::SliderInt("LUT intensity (%)",&g_bleak_i,0,200);
     mb_changed |= ImGui::SliderInt("CA (pixels x100)",&g_bleak_c,0,300);
     mb_changed |= ImGui::Combo("LUT input",&g_bleak_d,bleak_domains,2);
     if (mb_changed) {
@@ -100,3 +100,15 @@ edit("loader.cpp", [
 shutil.copyfile("syndicate-integrated/enhanced_mb.h", root / "enhanced_mb.h")
 
 shutil.copyfile("color-lab/bleak_london.h", root / "bleak_london.h")
+
+shutil.copyfile("syndicate-integrated/atmosphere_capture.h", root / "atmosphere_capture.h")
+edit("loader.cpp", [
+    ("bool handle(command_list *cmd_list)","bool handle(command_list *cmd_list, bool atmosphere_fullscreen=false)"),
+    ("\tCORE_READ_LOCK;\n\treturn g_draw != nullptr && g_draw(context, hash, &g_host);","\tif(atmosphere_fullscreen) atmosphere_capture::draw(context,hash);\n\tCORE_READ_LOCK;\n\treturn g_draw != nullptr && g_draw(context, hash, &g_host);"),
+    ("bool on_draw(command_list *cmd_list, uint32_t, uint32_t, uint32_t, uint32_t) { return handle(cmd_list); }","bool on_draw(command_list *cmd_list, uint32_t n, uint32_t instances, uint32_t, uint32_t) { return handle(cmd_list, instances==1&&(n==3||n==4||n==6)); }"),
+    ("bool on_draw_indexed(command_list *cmd_list, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) { return handle(cmd_list); }","bool on_draw_indexed(command_list *cmd_list, uint32_t n, uint32_t instances, uint32_t, int32_t, uint32_t) { return handle(cmd_list,instances==1&&n==6); }"),
+    ("\t\tg_shaders[handle.handle] = hash;","\t\tg_shaders[handle.handle] = hash;\n\t\tatmosphere_capture::remember(hash,desc->code,desc->code_size);"),
+    ("void on_present(effect_runtime *runtime)\n{","void on_present(effect_runtime *runtime)\n{\n\tatmosphere_capture::poll();")
+])
+loader = root / "loader.cpp"
+loader.write_text('#include "atmosphere_capture.h"\n'+loader.read_text(encoding="utf-8-sig"),encoding="utf-8")
