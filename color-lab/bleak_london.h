@@ -4,7 +4,7 @@
 #include <atomic>
 namespace bleak {
 using Microsoft::WRL::ComPtr;
-static std::atomic<int> preset{3}, intensity{0}, ca{0}, domain{0};
+static std::atomic<int> preset{3}, intensity{0}, ca{0}, domain{0}, bloom{0}, threshold{75};
 static ComPtr<ID3D11Device> device;
 static ComPtr<ID3D11ShaderResourceView> atlas;
 static ComPtr<ID3D11SamplerState> sampler;
@@ -16,13 +16,13 @@ static ComPtr<ID3D11ShaderResourceView> dest_srv;
 static ComPtr<ID3D11UnorderedAccessView> dest_uav;
 static bool attempted=false;
 static void reset(){atlas.Reset();sampler.Reset();constants.Reset();ps.Reset();cs.Reset();dest.Reset();dest_srv.Reset();dest_uav.Reset();device.Reset();attempted=false;}
-static bool active(){return intensity.load()>0||ca.load()>0;}
+static bool active(){return intensity.load()>0||ca.load()>0||bloom.load()>0;}
 static const char* source=R"HLSL(
 Texture2D<float4> Scene:register(t0);
 Texture2D<float4> Atlas:register(t1);
 SamplerState Linear:register(s0);
 RWTexture2D<float4> Dest:register(u0);
-cbuffer Params:register(b0){float2 Size;float Preset;float Intensity;float CA;float Domain;float2 Padding;}
+cbuffer Params:register(b0){float2 Size;float Preset;float Intensity;float CA;float Domain;float Bloom;float Threshold;}
 float3 ToLinear(float3 x){return lerp(x/12.92,pow((x+.055)/1.055,2.4),step(.04045,x));}
 float3 ToDisplay(float3 x){return lerp(x*12.92,1.055*pow(max(x,0),1.0/2.4)-.055,step(.0031308,x));}
 float3 Lookup(float3 c){
@@ -31,12 +31,27 @@ float3 Lookup(float3 c){
  float y=(Preset*32+p.g+.5)/160;
  return lerp(Atlas.SampleLevel(Linear,float2((z*32+p.r+.5)/1024,y),0).rgb,Atlas.SampleLevel(Linear,float2((z2*32+p.r+.5)/1024,y),0).rgb,frac(p.b));
 }
+float3 BloomTap(float2 uv){
+ float3 c=max(Scene.SampleLevel(Linear,saturate(uv),0).rgb,0);
+ float l=max(c.r,max(c.g,c.b));
+ return c*smoothstep(Threshold,Threshold+.20,l);
+}
+float3 SoftBloom(float2 uv){
+ float2 d=3.5/Size;
+ float3 s=0;
+ [unroll] for(int i=0;i<8;i++){
+ float a=i*0.7853981634;float2 axis=float2(cos(a),sin(a));
+ s+=BloomTap(uv+axis*d)*.65+BloomTap(uv+axis*d*2.5)*.35;
+ }
+ return s*.125;
+}
 float4 grade(float2 uv){
  float4 src=Scene.SampleLevel(Linear,uv,0);float3 c=src.rgb;
  if(CA>0){float2 radial=(uv-.5)*2;float2 shift=radial*dot(radial,radial)*.5*CA/Size;
  c.r=Scene.SampleLevel(Linear,saturate(uv+shift),0).r;c.b=Scene.SampleLevel(Linear,saturate(uv-shift),0).b;}
  if(Intensity>0){float3 base=saturate(c);float3 graded=Domain>.5?ToDisplay(Lookup(ToLinear(base))):Lookup(base);
  c=lerp(c,graded+max(c-1,0)+min(c,0),Intensity);}
+ if(Bloom>0)c+=SoftBloom(uv)*Bloom*.25;
  return float4(c,src.a);
 }
 float4 PS(float4 pos:SV_Position):SV_Target{return grade(pos.xy/Size);}
@@ -62,7 +77,7 @@ static bool prepare(ID3D11Device*d,const std::wstring&path,bool compute){
  else if(FAILED(d->CreatePixelShader(blob->GetBufferPointer(),blob->GetBufferSize(),nullptr,&ps)))return false;}
  return true;
 }
-static void params(ID3D11DeviceContext*ctx,UINT w,UINT h){float p[8]={float(w),float(h),float(preset.load()),atlas?intensity.load()*.01f:0.f,ca.load()*.01f,float(domain.load()),0,0};ctx->UpdateSubresource(constants.Get(),0,nullptr,p,0,0);}
+static void params(ID3D11DeviceContext*ctx,UINT w,UINT h){float p[8]={float(w),float(h),float(preset.load()),atlas?intensity.load()*.01f:0.f,ca.load()*.01f,float(domain.load()),bloom.load()*.01f,threshold.load()*.01f};ctx->UpdateSubresource(constants.Get(),0,nullptr,p,0,0);}
 static bool pixel(ID3D11DeviceContext*ctx,ID3D11Device*d,ID3D11ShaderResourceView*src,ID3D11RenderTargetView*out,UINT w,UINT h,const std::wstring&path){
  if(!active()||!prepare(d,path,false))return false;
  params(ctx,w,h);ID3D11ShaderResourceView* srvs[]={src,atlas.Get()};ID3D11SamplerState*s=sampler.Get();ID3D11Buffer*b=constants.Get();
