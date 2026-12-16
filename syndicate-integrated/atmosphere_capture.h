@@ -50,7 +50,7 @@ static void poll(){
 static void reflection(uint32_t hash){
  auto it=shaders.find(hash);if(it==shaders.end())return;
  ComPtr<ID3D11ShaderReflection> r;
- if(FAILED(D3DReflect(it->second.data(),it->second.size(),IID_ID3D11ShaderReflection,reinterpret_cast<void**>(r.GetAddressOf()))))return;
+ if(FAILED(D3DReflect(it->second.data(),it->second.size(),__uuidof(ID3D11ShaderReflection),reinterpret_cast<void**>(r.GetAddressOf()))))return;
  D3D11_SHADER_DESC sd{};if(FAILED(r->GetDesc(&sd)))return;
  for(UINT i=0;i<sd.ConstantBuffers;i++){auto*cb=r->GetConstantBufferByIndex(i);D3D11_SHADER_BUFFER_DESC bd{};if(FAILED(cb->GetDesc(&bd)))continue;
  D3D11_SHADER_INPUT_BIND_DESC bind{};UINT slot=999;if(bd.Name&&SUCCEEDED(r->GetResourceBindingDescByName(bd.Name,&bind)))slot=bind.BindPoint;
