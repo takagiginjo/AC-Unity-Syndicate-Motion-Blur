@@ -7,7 +7,8 @@
 #include <cstring>
 namespace fog_density {
 using Microsoft::WRL::ComPtr;
-static int density=100;
+static int density=100, profile=0, albedo=0, smog=0;
+static bool neutral(){return density==100&&profile==0&&albedo==0&&smog==0;}
 static std::atomic<unsigned> matches{0},applied{0},failed{0};
 static thread_local bool inside=false;
 static ComPtr<ID3D11Device> device;
@@ -17,7 +18,7 @@ static bool target(uint32_t h){
 }
 static bool run(ID3D11DeviceContext*c,uint32_t hash,UINT x,UINT y,UINT z){
  if(inside||!target(hash)||c->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE)return false;
- ++matches;if(density==100||!x||!y||!z)return false;
+ ++matches;if(neutral()||!x||!y||!z)return false;
  constexpr UINT size=5472,slot=6;
  ComPtr<ID3D11Buffer> original;c->CSGetConstantBuffers(slot,1,original.GetAddressOf());if(!original){++failed;return false;}
  D3D11_BUFFER_DESC desc{};original->GetDesc(&desc);if(desc.ByteWidth!=size){++failed;return false;}
@@ -38,7 +39,16 @@ static bool run(ID3D11DeviceContext*c,uint32_t hash,UINT x,UINT y,UINT z){
  c->CopyResource(staging.Get(),original.Get());D3D11_MAPPED_SUBRESOURCE m{};
  if(FAILED(c->Map(staging.Get(),0,D3D11_MAP_READ,0,&m))){++failed;return false;}
  unsigned char data[size];memcpy(data,m.pData,size);c->Unmap(staging.Get(),0);
- for(unsigned i=0;i<3;i++){float f;memcpy(&f,data+i*4,4);if(!std::isfinite(f)||f<0){++failed;return false;}f*=density*.01f;memcpy(data+i*4,&f,4);}
+ const float dlcDensity[3]={.008512f,.000955f,.000257f};
+ const float dlcAlbedo[3]={.334f,.405f,.453f};
+ const float dlcSmog[3]={.899f,.797f,.500f};
+ for(unsigned i=0;i<3;i++){float f;memcpy(&f,data+i*4,4);if(!std::isfinite(f)||f<0){++failed;return false;}
+ f=(f+(dlcDensity[i]-f)*(profile*.01f))*(density*.01f);memcpy(data+i*4,&f,4);}
+ auto blend=[&](unsigned offset,const float* target,int amount){
+ if(!amount)return true;
+ for(unsigned i=0;i<3;i++){float f;memcpy(&f,data+offset+i*4,4);if(!std::isfinite(f)||f<0)return false;
+ f+=(target[i]-f)*(amount*.01f);memcpy(data+offset+i*4,&f,4);}return true;};
+ if(!blend(304,dlcAlbedo,albedo)||!blend(320,dlcSmog,smog)){++failed;return false;}
  c->UpdateSubresource(replacement.Get(),0,nullptr,data,0,0);
  ID3D11Buffer* r=replacement.Get();ID3D11Buffer* o=original.Get();
  inside=true;c->CSSetConstantBuffers(slot,1,&r);c->Dispatch(x,y,z);
