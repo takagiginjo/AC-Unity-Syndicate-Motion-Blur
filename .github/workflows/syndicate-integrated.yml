@@ -48,7 +48,7 @@ jobs:
           Copy-Item syndicate-integrated/README.md dist/README.md
       - uses: actions/upload-artifact@v4
         with:
-          name: ACS-Integrated-v0.3.8-fog-probe
+          name: ACS-Integrated-v0.3.9-native-density
           path: |
             dist/acsdlss.addon64
             dist/UPSTREAM-LICENSE.txt
