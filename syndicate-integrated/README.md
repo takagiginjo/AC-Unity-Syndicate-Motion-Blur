@@ -8,3 +8,6 @@ Reverts classic camera-only blur to the previous 32-tap shared rejection v2 base
 
 ## Temporal stability experiment v0.3.4
 Moving object current-color bias slider 0–100 (default 100 preserves upstream). Lower values may reduce marked-geometry shimmer but can increase ghosting. Changing bias or jitter sign requests one history reset. No changes to vector blur, character protection, camera jitter math or Unity. Compare static camera and movement with blur off/on. Build/runtime unverified.
+
+## Unity-style mask threshold experiment
+The shared shader already matches Unity's candidate protection, depth weighting and cross-mask tap rejection. ACS formerly used a fixed 50% alpha threshold, compared with Unity's 25%. New persistent Moving mark threshold defaults to 25% (experimental); set 50% to restore the previous ACS mask. Does not change upstream DLSS motion decoding, near-depth cutoff, world depth rejection, grading, or sample counts. Native moving marks diagnostic follows the selected threshold; compare 25 and 50 in Character mask view while moving. Not a unique player mask: extra NPCs or geometry may be selected. No runtime validation yet.
