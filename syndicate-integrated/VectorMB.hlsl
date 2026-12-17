@@ -3,7 +3,7 @@ Texture2D<float4> Scene : register(t0);
 Texture2D<float2> Motion : register(t1);
 Texture2D<float> Depth : register(t2);
 RWTexture2D<float4> Output : register(u0);
-cbuffer Params : register(b0) { float Shutter; float Tolerance; float Debug; float MaxPixels; float VelocityRejection; float MaskMode; float MaskStrength; float NearCut; float MaskAvailable; float MarkThreshold; float WorldDepthRejection; float Samples; };
+cbuffer Params : register(b0) { float Shutter; float Tolerance; float Debug; float MaxPixels; float VelocityRejection; float MaskMode; float MaskStrength; float NearCut; float MaskAvailable; float MarkThreshold; float WorldDepthRejection; float Samples; float MaskTightness; float3 Pad; };
 int2 guide(float2 uv,uint2 sz) { return clamp(int2(uv*sz),int2(0,0),int2(sz)-1); }
 
 
@@ -16,9 +16,12 @@ float characterMask(int2 p,float2 uv,float z){
  float marked=rawMark(p);
  [branch] if(marked==0)return 0;
  if(MaskMode<1.5)return marked;
- float nearWeight=smoothstep(NearCut*.5,NearCut,z);
- float radius=length((uv-float2(.5,.60))/float2(.42,.65));
- return marked*nearWeight*(1-smoothstep(.75,1.0,radius));
+ // Narrow only the near-player candidate, not the native all-marks mode.
+ float tight=saturate(MaskTightness);
+ float nearWeight=smoothstep(NearCut*lerp(.5,.7,tight),NearCut,z);
+ float2 extent=lerp(float2(.42,.65),float2(.25,.46),tight);
+ float radius=length((uv-float2(.5,.60))/extent);
+ return marked*nearWeight*(1-smoothstep(lerp(.75,.82,tight),1.0,radius));
 }
 
 // Global depth gate is independent of moving marks and character protection.

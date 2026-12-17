@@ -2,7 +2,7 @@
 using Microsoft::WRL::ComPtr;
 #include "bleak_london.h"
 namespace vector_mb {
-std::atomic<int> enabled{1}, shutter{50}, tolerance{10}, debug{0}, motion_reject{50}, mask_mode{2}, mask_strength{100}, mask_near{15}, world_depth{0}, quality{1}, mark_threshold{25};
+std::atomic<int> enabled{1}, shutter{50}, tolerance{10}, debug{0}, motion_reject{50}, mask_mode{2}, mask_strength{100}, mask_near{15}, world_depth{0}, quality{1}, mark_threshold{25}, mask_tightness{35};
 std::atomic<unsigned> frames{0};
 static ComPtr<ID3D11ComputeShader> cs;
 static ComPtr<ID3D11Buffer> constants;
@@ -25,7 +25,7 @@ static bool prepare(const D3D11_TEXTURE2D_DESC& d){
   if(FAILED(hr)){status("compute shader initialization failed");return false;}
  }
  if(!constants){
-  D3D11_BUFFER_DESC cb{};cb.ByteWidth=48;cb.Usage=D3D11_USAGE_DEFAULT;cb.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
+  D3D11_BUFFER_DESC cb{};cb.ByteWidth=64;cb.Usage=D3D11_USAGE_DEFAULT;cb.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
   if(FAILED(g_device->CreateBuffer(&cb,nullptr,constants.GetAddressOf()))){status("constant buffer initialization failed");return false;}
  }
  D3D11_TEXTURE2D_DESC old{};if(output)output->GetDesc(&old);
@@ -69,7 +69,7 @@ static ID3D11Texture2D* apply(ID3D11DeviceContext* ctx,ID3D11Texture2D* scene,ID
   if(!mr||FAILED(mr.As(&mt)))marks=nullptr;
   else {mt->GetDesc(&mm);if(ms.ViewDimension!=D3D11_SRV_DIMENSION_TEXTURE2D||ms.Texture2D.MostDetailedMip!=0||mm.Width!=md.Width||mm.Height!=md.Height||mm.SampleDesc.Count!=1||mm.ArraySize!=1)marks=nullptr;}
  }
- const float p[12]={shutter.load()*.01f,tolerance.load()*.01f,float(debug.load()),96.f,motion_reject.load()*.01f,float(mask_mode.load()),mask_strength.load()*.01f,mask_near.load()*.001f,marks?1.f:0.f,mark_threshold.load()*.01f,world_depth.load()*.01f,quality.load()==0?8.f:quality.load()==2?32.f:16.f};
+ const float p[16]={shutter.load()*.01f,tolerance.load()*.01f,float(debug.load()),96.f,motion_reject.load()*.01f,float(mask_mode.load()),mask_strength.load()*.01f,mask_near.load()*.001f,marks?1.f:0.f,mark_threshold.load()*.01f,world_depth.load()*.01f,quality.load()==0?8.f:quality.load()==2?32.f:16.f,mask_tightness.load()*.01f,0.f,0.f,0.f};
  ctx->ClearState();
  ctx->UpdateSubresource(constants.Get(),0,nullptr,p,0,0);
  ID3D11ShaderResourceView* srvs[]={*view,mv.Get(),depth,marks};ID3D11UnorderedAccessView* u=output_uav.Get();ID3D11Buffer* cb=constants.Get();
