@@ -3,7 +3,7 @@ Texture2D<float4> Scene : register(t0);
 Texture2D<float2> Motion : register(t1);
 Texture2D<float> Depth : register(t2);
 RWTexture2D<float4> Output : register(u0);
-cbuffer Params : register(b0) { float Shutter; float Tolerance; float Debug; float MaxPixels; float VelocityRejection; float MaskMode; float MaskStrength; float NearCut; float MaskAvailable; float MarkThreshold; float WorldDepthRejection; float Pad; };
+cbuffer Params : register(b0) { float Shutter; float Tolerance; float Debug; float MaxPixels; float VelocityRejection; float MaskMode; float MaskStrength; float NearCut; float MaskAvailable; float MarkThreshold; float WorldDepthRejection; float Samples; };
 int2 guide(float2 uv,uint2 sz) { return clamp(int2(uv*sz),int2(0,0),int2(sz)-1); }
 
 
@@ -14,6 +14,7 @@ float rawMark(int2 p){return step(MarkThreshold,Marks.Load(int3(p,0)).a);}
 float characterMask(int2 p,float2 uv,float z){
  [branch] if(MaskMode<.5||MaskAvailable<.5||!isfinite(z))return 0;
  float marked=rawMark(p);
+ [branch] if(marked==0)return 0;
  if(MaskMode<1.5)return marked;
  float nearWeight=smoothstep(NearCut*.5,NearCut,z);
  float radius=length((uv-float2(.5,.60))/float2(.42,.65));
@@ -21,10 +22,11 @@ float characterMask(int2 p,float2 uv,float z){
 }
 
 // Global depth gate is independent of moving marks and character protection.
-float mb_weight(float z,float d,float2 v,float2 m,float tol,float rejection,float depthStrength){
- float dd=abs(z-d)/max(max(abs(z),abs(d)),1e-5);
- float dw=1-smoothstep(tol*.55,tol,dd);
- float a=length(v),b=length(m);
+float mb_weight(float z,float d,float2 v,float2 m,float tol,float rejection,float depthStrength,float a){
+ float dw=1;
+ [branch] if(depthStrength>0){float dd=abs(z-d)/max(max(abs(z),abs(d)),1e-5);float gate=1-smoothstep(tol*.55,tol,dd);dw=lerp(1.0,gate*gate,saturate(depthStrength));}
+ [branch] if(rejection<=0)return dw;
+ float b=length(m);
  float cosine=dot(v,m)/max(a*b,1e-4);
  float direction=1-smoothstep(-.15,.75,cosine);
  float mag=abs(a-b)/max(max(a,b),1.0);
@@ -32,7 +34,7 @@ float mb_weight(float z,float d,float2 v,float2 m,float tol,float rejection,floa
  float stationary=1-smoothstep(.35,1.5,b);
  float conflict=max(direction*.85,max(magnitude*.6,stationary*.85));
  float vw=1-saturate(rejection)*conflict;
- return lerp(1.0,dw*dw,saturate(depthStrength))*vw;
+ return dw*vw;
 }
 
 [numthreads(8,8,1)]
@@ -55,18 +57,20 @@ void main(uint3 id:SV_DispatchThreadID){
  if(speed<.75||Shutter<=0){Output[id.xy]=Debug>2.5?float4(0,0,1,1):center;return;}
  float2 delta=px*Shutter;delta*=min(1.0,MaxPixels/max(length(delta),.001));delta/=outSize;
  float3 sum=center.rgb;float weight=1;
- [loop]for(int i=0;i<32;i++){
-  float2 u=uv+delta*((i+.5)/32-.5);
+ int n=(int)Samples;float invN=1.0/n;
+ [loop]for(int i=0;i<n;i++){
+  float2 u=uv+delta*((i+.5)*invN-.5);
   if(any(u<0)||any(u>=1))continue;
   int2 q=guide(u,renderSize);
   float d=Depth.Load(int3(q,0));float2 v=Motion.Load(int3(q,0))*float2(outSize)/float2(renderSize);
   if(!isfinite(d)||!all(isfinite(v)))continue;
   float depthStrength=WorldDepthRejection;
-  float w=mb_weight(z,d,px,v,Tolerance,VelocityRejection,depthStrength);
+  float w=mb_weight(z,d,px,v,Tolerance,VelocityRejection,depthStrength,speed);
   [branch] if(MaskMode>.5&&MaskAvailable>.5&&MaskStrength>0)w*=1-MaskStrength*saturate(abs(cm-characterMask(q,u,d)));
   // Point colour sampling prevents leakage across rejected foreground edges.
+  [branch] if(w<=0)continue;
   sum+=Scene.Load(int3(guide(u,outSize),0)).rgb*w;weight+=w;
  }
- if(Debug>2.5){float coverage=saturate((weight-1)/32);Output[id.xy]=float4(1-coverage,coverage,0,1);return;}
+ if(Debug>2.5){float coverage=saturate((weight-1)*invN);Output[id.xy]=float4(1-coverage,coverage,0,1);return;}
  Output[id.xy]=float4(lerp(sum/weight,center.rgb,protect),center.a);
 }

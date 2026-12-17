@@ -2,7 +2,7 @@
 using Microsoft::WRL::ComPtr;
 #include "bleak_london.h"
 namespace enhanced {
-static bool enabled=true; static float shutter=50.f, reject=10.f, motion_reject=50.f; static int debug=0;
+static bool enabled=true; static float shutter=50.f, reject=10.f, motion_reject=50.f; static int debug=0; static int quality=1;
 static int mask_mode=2; static float mask_strength=100.f,mask_near=15.f,world_depth=0.f;
 static bool frame_valid=false, reported=false;
 static const char* status="Waiting for DLAA delivery";
@@ -18,6 +18,7 @@ static UINT width=0,height=0; static DXGI_FORMAT fmt=DXGI_FORMAT_UNKNOWN, viewfm
 static std::wstring settings(){return wide(g_root+"UnityEnhanced.ini");}
 static void load(){
  auto p=settings(); bleak::preset=std::clamp((int)GetPrivateProfileIntW(L"BleakLondon",L"Preset",3,p.c_str()),0,4); bleak::intensity=std::clamp((int)GetPrivateProfileIntW(L"BleakLondon",L"Intensity",0,p.c_str()),0,100); bleak::ca=std::clamp((int)GetPrivateProfileIntW(L"BleakLondon",L"CA",0,p.c_str()),0,300); bleak::domain=std::clamp((int)GetPrivateProfileIntW(L"BleakLondon",L"Domain",0,p.c_str()),0,1); enabled=GetPrivateProfileIntW(L"MotionBlur",L"Enabled",1,p.c_str())!=0;
+ quality=std::clamp((int)GetPrivateProfileIntW(L"MotionBlur",L"Quality",1,p.c_str()),0,2);
  shutter=(float)GetPrivateProfileIntW(L"MotionBlur",L"Shutter",50,p.c_str());
  reject=(float)GetPrivateProfileIntW(L"MotionBlur",L"DepthTolerance",10,p.c_str());
  motion_reject=std::clamp((float)GetPrivateProfileIntW(L"MotionBlur",L"VelocityRejection",50,p.c_str()),0.f,100.f);
@@ -29,6 +30,7 @@ static void load(){
 }
 static void save(){
  auto p=settings(); WritePrivateProfileStringW(L"BleakLondon",L"Preset",std::to_wstring(bleak::preset.load()).c_str(),p.c_str()); WritePrivateProfileStringW(L"BleakLondon",L"Intensity",std::to_wstring(bleak::intensity.load()).c_str(),p.c_str()); WritePrivateProfileStringW(L"BleakLondon",L"CA",std::to_wstring(bleak::ca.load()).c_str(),p.c_str()); WritePrivateProfileStringW(L"BleakLondon",L"Domain",std::to_wstring(bleak::domain.load()).c_str(),p.c_str()); WritePrivateProfileStringW(L"MotionBlur",L"Enabled",enabled?L"1":L"0",p.c_str());
+ WritePrivateProfileStringW(L"MotionBlur",L"Quality",std::to_wstring(quality).c_str(),p.c_str());
  WritePrivateProfileStringW(L"MotionBlur",L"Shutter",std::to_wstring((int)shutter).c_str(),p.c_str());
  WritePrivateProfileStringW(L"MotionBlur",L"DepthTolerance",std::to_wstring((int)reject).c_str(),p.c_str());
  WritePrivateProfileStringW(L"MotionBlur",L"VelocityRejection",std::to_wstring((int)motion_reject).c_str(),p.c_str());
@@ -39,6 +41,7 @@ static void save(){
 }
 static void overlay(effect_runtime*){
  bool changed=ImGui::Checkbox("Vector Motion Blur",&enabled);
+ changed|=ImGui::Combo("MB quality",&quality,"Performance (8)\0Quality (16)\0Original (32)\0");
  changed|=ImGui::SliderFloat("Shutter speed (%)",&shutter,0.f,200.f,"%.0f");
  changed|=ImGui::SliderFloat("Depth tolerance (%)",&reject,1.f,50.f,"%.0f");
  changed|=ImGui::SliderFloat("World depth rejection (%)",&world_depth,0.f,100.f,"%.0f");
@@ -64,7 +67,7 @@ static void overlay(effect_runtime*){
  ImGui::RadioButton("Depth",&debug,2);
  ImGui::RadioButton("Rejection coverage",&debug,3);
  ImGui::RadioButton("Character mask",&debug,4); ImGui::SameLine(); ImGui::RadioButton("Native moving marks",&debug,5);
- ImGui::TextUnformatted("32 samples | Post-DLAA | Global depth separation v0.2.3");
+ ImGui::TextUnformatted("Post-DLAA | Optimized vector blur");
  ImGui::TextUnformatted("White = protected candidate; raw marks are not player IDs.");
  if(debug==3)ImGui::TextUnformatted("Blue: low motion | red: rejected | green: accepted");
  ImGui::TextUnformatted(status);
@@ -75,7 +78,7 @@ Texture2D<float4> Scene:register(t0);
 Texture2D<float2> Motion:register(t1);
 Texture2D<float> Depth:register(t2);
 SamplerState LinearClamp:register(s0);
-cbuffer Params:register(b0){float2 Size;float Shutter;float Tolerance;float Debug;float VelocityRejection;float MaskMode;float MaskStrength;float NearCut;float MaskAvailable;float MarkThreshold;float WorldDepthRejection;}
+cbuffer Params:register(b0){float2 Size;float Shutter;float Tolerance;float Debug;float VelocityRejection;float MaskMode;float MaskStrength;float NearCut;float MaskAvailable;float MarkThreshold;float WorldDepthRejection;float Samples;float3 Pad;}
 struct V{float4 pos:SV_Position;float2 uv:TEXCOORD0;};
 V VS(uint id:SV_VertexID){V o;float2 p=float2((id<<1)&2,id&2);o.uv=p;o.pos=float4(p*float2(2,-2)+float2(-1,1),0,1);return o;}
 int2 coord(float2 uv){return clamp(int2(uv*Size),int2(0,0),int2(Size)-1);}
@@ -89,6 +92,7 @@ float rawMark(int2 p){return step(MarkThreshold,Marks.Load(int3(p,0)).a);}
 float characterMask(int2 p,float2 uv,float z){
  [branch] if(MaskMode<.5||MaskAvailable<.5||!isfinite(z))return 0;
  float marked=rawMark(p);
+ [branch] if(marked==0)return 0;
  if(MaskMode<1.5)return marked;
  float nearWeight=smoothstep(NearCut*.5,NearCut,z);
  float radius=length((uv-float2(.5,.60))/float2(.42,.65));
@@ -96,10 +100,11 @@ float characterMask(int2 p,float2 uv,float z){
 }
 
 // Global depth gate is independent of moving marks and character protection.
-float mb_weight(float z,float d,float2 v,float2 m,float tol,float rejection,float depthStrength){
- float dd=abs(z-d)/max(max(abs(z),abs(d)),1e-5);
- float dw=1-smoothstep(tol*.55,tol,dd);
- float a=length(v),b=length(m);
+float mb_weight(float z,float d,float2 v,float2 m,float tol,float rejection,float depthStrength,float a){
+ float dw=1;
+ [branch] if(depthStrength>0){float dd=abs(z-d)/max(max(abs(z),abs(d)),1e-5);float gate=1-smoothstep(tol*.55,tol,dd);dw=lerp(1.0,gate*gate,saturate(depthStrength));}
+ [branch] if(rejection<=0)return dw;
+ float b=length(m);
  float cosine=dot(v,m)/max(a*b,1e-4);
  float direction=1-smoothstep(-.15,.75,cosine);
  float mag=abs(a-b)/max(max(a,b),1.0);
@@ -107,7 +112,7 @@ float mb_weight(float z,float d,float2 v,float2 m,float tol,float rejection,floa
  float stationary=1-smoothstep(.35,1.5,b);
  float conflict=max(direction*.85,max(magnitude*.6,stationary*.85));
  float vw=1-saturate(rejection)*conflict;
- return lerp(1.0,dw*dw,saturate(depthStrength))*vw;
+ return dw*vw;
 }
 
 float4 PS(V i):SV_Target{
@@ -124,17 +129,19 @@ float4 PS(V i):SV_Target{
  float speed=length(v);if(speed<0.75||Shutter<=0)return Debug>2.5?float4(0,0,1,1):orig;
  float2 delta=v*(Shutter/100);delta*=min(1.0,96.0/max(length(delta),0.001));delta/=Size;
  float4 sum=orig;float weight=1;
- [loop]for(int k=0;k<32;k++){
-  float t=(k+0.5)/32.0-0.5;float2 q=uv+delta*t;
+ int n=(int)Samples;float invN=1.0/n;
+ [loop]for(int k=0;k<n;k++){
+  float t=(k+0.5)*invN-0.5;float2 q=uv+delta*t;
   if(any(q<0)||any(q>=1))continue;
   int2 qp=coord(q);float d=Depth.Load(int3(qp,0));float2 m=Motion.Load(int3(qp,0));
   if(!isfinite(d)||!finite2(m))continue;
   float depthStrength=WorldDepthRejection;
-  float w=mb_weight(z,d,v,m,Tolerance,VelocityRejection,depthStrength);
+  float w=mb_weight(z,d,v,m,Tolerance,VelocityRejection,depthStrength,speed);
   [branch] if(MaskMode>.5&&MaskAvailable>.5&&MaskStrength>0)w*=1-MaskStrength*saturate(abs(cm-characterMask(qp,q,d)));
+  [branch] if(w<=0)continue;
   sum+=Scene.Load(int3(qp,0))*w;weight+=w;
  }
- if(Debug>2.5){float coverage=saturate((weight-1)/32);return float4(1-coverage,coverage,0,1);}
+ if(Debug>2.5){float coverage=saturate((weight-1)*invN);return float4(1-coverage,coverage,0,1);}
  return float4(lerp((sum/weight).rgb,orig.rgb,protect),orig.a);
 }
 )HLSL";
@@ -148,7 +155,7 @@ static bool init(ID3D11Device* d){
  if(FAILED(d->CreateVertexShader(vb->GetBufferPointer(),vb->GetBufferSize(),nullptr,vs.ReleaseAndGetAddressOf()))||
     FAILED(d->CreatePixelShader(pb->GetBufferPointer(),pb->GetBufferSize(),nullptr,ps.ReleaseAndGetAddressOf())))return false;
  D3D11_SAMPLER_DESC sd{};sd.Filter=D3D11_FILTER_MIN_MAG_MIP_LINEAR;sd.AddressU=sd.AddressV=sd.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;sd.ComparisonFunc=D3D11_COMPARISON_NEVER;sd.MaxLOD=D3D11_FLOAT32_MAX;
- D3D11_BUFFER_DESC bd{};bd.ByteWidth=48;bd.Usage=D3D11_USAGE_DEFAULT;bd.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
+ D3D11_BUFFER_DESC bd{};bd.ByteWidth=64;bd.Usage=D3D11_USAGE_DEFAULT;bd.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
  return SUCCEEDED(d->CreateSamplerState(&sd,sampler.ReleaseAndGetAddressOf()))&&SUCCEEDED(d->CreateBuffer(&bd,nullptr,cb.ReleaseAndGetAddressOf()));
 }
 static ID3D11ShaderResourceView* binding(effect_runtime* rt,const char* name){
@@ -200,7 +207,7 @@ static void apply(effect_runtime* rt,ID3D11DeviceContext* ctx,resource_view targ
  }
  // The caller has swapped to an isolated D3D11 context state.
  ctx->ClearState();ctx->CopySubresourceRegion(scratch.Get(),0,0,0,0,tex.Get(),src_sub,nullptr);
- float p[12]={(float)width,(float)height,shutter,reject/100.f,(float)debug,motion_reject/100.f,float(mask_mode),mask_strength/100.f,mask_near*.001f,marks?1.f:0.f,.25f,world_depth*.01f};ctx->UpdateSubresource(cb.Get(),0,nullptr,p,0,0);
+ float p[16]={(float)width,(float)height,shutter,reject/100.f,(float)debug,motion_reject/100.f,float(mask_mode),mask_strength/100.f,mask_near*.001f,marks?1.f:0.f,.25f,world_depth*.01f,quality==0?8.f:quality==2?32.f:16.f,0.f,0.f,0.f};ctx->UpdateSubresource(cb.Get(),0,nullptr,p,0,0);
  D3D11_VIEWPORT vp{0,0,(float)width,(float)height,0,1};ctx->RSSetViewports(1,&vp);
  ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);ctx->VSSetShader(vs.Get(),nullptr,0);ctx->PSSetShader(ps.Get(),nullptr,0);
  ID3D11Buffer* b=cb.Get();ctx->PSSetConstantBuffers(0,1,&b);ID3D11SamplerState* sm=sampler.Get();ctx->PSSetSamplers(0,1,&sm);
@@ -212,7 +219,7 @@ static void apply(effect_runtime* rt,ID3D11DeviceContext* ctx,resource_view targ
   bleak::pixel(ctx,d.Get(),color.Get(),out,w,h,wide(g_root+"BleakLondon.rgba"));
  }
  ctx->ClearState();
- if(!reported){reported=true;logf("Unity Enhanced: 32-sample post-DLAA blur executed %ux%u",width,height);}
+ if(!reported){reported=true;logf("Unity Enhanced: optimized post-DLAA blur executed %ux%u",width,height);}
  note(marks?"Post-DLAA vector blur | native marks available":"Post-DLAA vector blur | native marks missing (mask bypass)");
 }
 }
