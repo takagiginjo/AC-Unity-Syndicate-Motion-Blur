@@ -30,12 +30,9 @@ float mb_weight(float z,float d,float2 v,float2 m,float tol,float rejection,floa
  [branch] if(depthStrength>0){float dd=abs(z-d)/max(max(abs(z),abs(d)),1e-5);float gate=1-smoothstep(tol*.55,tol,dd);dw=lerp(1.0,gate*gate,saturate(depthStrength));}
  [branch] if(rejection<=0)return dw;
  float b=length(m);
- float cosine=dot(v,m)/max(a*b,1e-4);
- float direction=1-smoothstep(-.15,.75,cosine);
- float mag=abs(a-b)/max(max(a,b),1.0);
- float magnitude=smoothstep(.55,.98,mag);
- float stationary=1-smoothstep(.35,1.5,b);
- float conflict=max(direction*.85,max(magnitude*.6,stationary*.85));
+ float delta=length(v-m);
+ float threshold=1.5+0.20*max(a,b);
+ float conflict=smoothstep(threshold,3.0*threshold,delta);
  float vw=1-saturate(rejection)*conflict;
  return dw*vw;
 }
@@ -62,13 +59,14 @@ void main(uint3 id:SV_DispatchThreadID){
  float3 sum=center.rgb;float weight=1;
  int n=(int)Samples;float invN=1.0/n;
  [loop]for(int i=0;i<n;i++){
-  float2 u=uv+delta*((i+.5)*invN-.5);
+  float t=(i+.5)*invN-.5;
+  float2 u=uv+delta*t;
   if(any(u<0)||any(u>=1))continue;
   int2 q=guide(u,renderSize);
   float d=Depth.Load(int3(q,0));float2 v=Motion.Load(int3(q,0))*float2(outSize)/float2(renderSize);
   if(!isfinite(d)||!all(isfinite(v)))continue;
   float depthStrength=WorldDepthRejection;
-  float w=mb_weight(z,d,px,v,Tolerance,VelocityRejection,depthStrength,speed);
+  float w=mb_weight(z,d,px,v,Tolerance,VelocityRejection,depthStrength,speed)*(1.0-0.9*abs(t));
   [branch] if(MaskMode>.5&&MaskAvailable>.5&&MaskStrength>0)w*=1-MaskStrength*saturate(abs(cm-characterMask(q,u,d)));
   // Point colour sampling prevents leakage across rejected foreground edges.
   [branch] if(w<=0)continue;
