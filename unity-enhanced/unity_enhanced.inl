@@ -105,12 +105,9 @@ float mb_weight(float z,float d,float2 v,float2 m,float tol,float rejection,floa
  [branch] if(depthStrength>0){float dd=abs(z-d)/max(max(abs(z),abs(d)),1e-5);float gate=1-smoothstep(tol*.55,tol,dd);dw=lerp(1.0,gate*gate,saturate(depthStrength));}
  [branch] if(rejection<=0)return dw;
  float b=length(m);
- float cosine=dot(v,m)/max(a*b,1e-4);
- float direction=1-smoothstep(-.15,.75,cosine);
- float mag=abs(a-b)/max(max(a,b),1.0);
- float magnitude=smoothstep(.55,.98,mag);
- float stationary=1-smoothstep(.35,1.5,b);
- float conflict=max(direction*.85,max(magnitude*.6,stationary*.85));
+ float delta=length(v-m);
+ float threshold=1.5+0.20*max(a,b);
+ float conflict=smoothstep(threshold,3.0*threshold,delta);
  float vw=1-saturate(rejection)*conflict;
  return dw*vw;
 }
@@ -136,7 +133,7 @@ float4 PS(V i):SV_Target{
   int2 qp=coord(q);float d=Depth.Load(int3(qp,0));float2 m=Motion.Load(int3(qp,0));
   if(!isfinite(d)||!finite2(m))continue;
   float depthStrength=WorldDepthRejection;
-  float w=mb_weight(z,d,v,m,Tolerance,VelocityRejection,depthStrength,speed);
+  float w=mb_weight(z,d,v,m,Tolerance,VelocityRejection,depthStrength,speed)*(1.0-0.9*abs(t));
   [branch] if(MaskMode>.5&&MaskAvailable>.5&&MaskStrength>0)w*=1-MaskStrength*saturate(abs(cm-characterMask(qp,q,d)));
   [branch] if(w<=0)continue;
   sum+=Scene.Load(int3(qp,0))*w;weight+=w;
