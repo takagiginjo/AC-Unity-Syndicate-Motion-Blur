@@ -1,7 +1,7 @@
 name: Syndicate Integrated DLSS and Vector MB
 on:
   push:
-    branches: [unity-enhanced-exp]
+    branches: [unity-enhanced-exp, experiment/adaptive-vmb2-enhanced]
     paths: ['syndicate-integrated/**', '.github/workflows/syndicate-integrated.yml']
   workflow_dispatch:
 permissions:
