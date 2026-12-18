@@ -1,0 +1,18 @@
+LIBRARY KERNEL32.dll
+EXPORTS
+K32EnumProcessModules
+GetCurrentProcess
+GetCurrentProcessId
+GetTickCount64
+GetProcAddress
+GetModuleFileNameA
+DisableThreadLibraryCalls
+CreateDirectoryA
+CreateFileA
+WriteFile
+CloseHandle
+AcquireSRWLockExclusive
+ReleaseSRWLockExclusive
+GetPrivateProfileIntA
+WritePrivateProfileStringA
+LoadLibraryA

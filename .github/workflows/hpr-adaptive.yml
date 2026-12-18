@@ -1,0 +1,18 @@
+name: HPR Adaptive VMB experiment
+on:
+  push:
+    branches: [experiment/hpr-adaptive-vmb2]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build HPR add-on
+        shell: pwsh
+        run: ./hpr-adaptive/Build.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HPR-Adaptive-VMB2-experimental
+          path: hpr-adaptive/HPREnhancedHunter.addon64
+          if-no-files-found: error
